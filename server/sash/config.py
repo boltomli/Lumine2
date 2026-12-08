@@ -197,6 +197,33 @@ SETTINGS: tuple[Setting, ...] = (
        "Keep embed_tokens in zero-copy pinned host RAM (via cudaHostGetDevicePointer) to save ~2 GB VRAM; CUDA-graph compatible.",
        "将 embed_tokens 驻留在零拷贝锁页主机内存中（通过 cudaHostGetDevicePointer），可节省约 2 GB 显存且兼容 CUDA Graph。",
        advanced=True),
+    _s("EMBED_HOST_DTYPE", "str", "auto", HARDWARE,
+       "Precision of the host-resident embed_tokens when PINNED_EMBED_OFFLOAD=1: auto (int4 when "
+       "WEIGHT_QUANT=int4, else bf16), bf16 (1.94 GB host, 0 VRAM) or int4 (0.55 GB host, 0 VRAM, "
+       "needs the int4 artifact).",
+       "PINNED_EMBED_OFFLOAD=1 时主机驻留 embed_tokens 的精度：auto（WEIGHT_QUANT=int4 时用 int4，否则 bf16）、"
+       "bf16（主机 1.94 GB，显存 0）或 int4（主机 0.55 GB，显存 0，需要 int4 权重产物）。",
+       advanced=True, choices=("auto", "bf16", "int4")),
+    _s("WEIGHT_QUANT", "str", "fp8", HARDWARE,
+       "Weight precision of the served checkpoint: fp8 (the shipped engine path) or int4 (affine "
+       "group-64 artifact from `python -m sash.quant_int4 convert`). int4 cuts resident weights from "
+       "~9.9 GiB to ~5.0 GiB, which is what makes a 6-8 GB card usable; it trades a few percent of "
+       "output quality and some per-token latency for that.",
+       "所服务权重的精度：fp8（原引擎路径）或 int4（由 `python -m sash.quant_int4 convert` 生成的仿射 group-64 "
+       "产物）。int4 把常驻权重从约 9.9 GiB 降到约 5.0 GiB，这是 6-8 GB 显卡可用的前提；代价是少量输出质量"
+       "与每个 token 的延迟。",
+       choices=("fp8", "int4")),
+    _s("MTP_ENABLED", "bool", "1", HARDWARE,
+       "Speculative-decoding (MTP) head. Turn off to save the 0.46 GB draft head and its cache on a "
+       "memory-bound card; the target model still decodes one token per step.",
+       "推测解码（MTP）头。在显存受限的显卡上关闭可省去 0.46 GB 的草稿头及其缓存；目标模型仍按每步一个 token 解码。",
+       advanced=True),
+    _s("LM_HEAD_HOST_OFFLOAD", "bool", "0", HARDWARE,
+       "Keep the output head in pinned host RAM and gather only the grammar shortlist (~475 rows, "
+       "~1 MiB) per step, saving 0.55 GB VRAM. Requires ACTION_GRAMMAR=1 and GRAMMAR_SPARSE_HEAD=1.",
+       "将输出头驻留在锁页主机内存中，每步只搬运语法候选行（约 475 行、约 1 MiB），可节省 0.55 GB 显存。"
+       "需要 ACTION_GRAMMAR=1 且 GRAMMAR_SPARSE_HEAD=1。",
+       advanced=True),
     # ── tensor parallelism ───────────────────────────────────────────────────
     _s("TP_SIZE", "int", "1", PARALLEL, "1 or 2 GPUs.", "使用 1 张或 2 张 GPU。"),
     _s("TP2_ALLOW_ANY_PAIR", "bool", "0", PARALLEL,
@@ -306,6 +333,26 @@ def validate(environ=None) -> None:
     for setting in SETTINGS:
         if _raw(setting.name, environ) is not None:
             _GETTERS[setting.kind](setting.name, environ=environ)
+    # The host-resident output head only pays off with the grammar shortlist: a
+    # full-vocabulary gather would move 140 MiB of weights per decoded token.
+    if get_bool("LM_HEAD_HOST_OFFLOAD", environ=environ) and not (
+            get_bool("ACTION_GRAMMAR", environ=environ)
+            and get_bool("GRAMMAR_SPARSE_HEAD", environ=environ)):
+        raise ValueError("LM_HEAD_HOST_OFFLOAD=1 requires ACTION_GRAMMAR=1 and GRAMMAR_SPARSE_HEAD=1 "
+                         "so each step gathers only the grammar shortlist")
+    for name in _AWAITING_ENGINE:
+        raw = _raw(name, environ)
+        if raw is None or raw == BY_NAME[name].default:
+            continue
+        raise NotImplementedError(
+            f"{name}={raw} is accepted by the kernel layer but `engine.load_weights()` and the "
+            f"decode loop do not consume it yet; serving would silently fall back to FP8. "
+            f"See docs/INT4.md for the tested pieces and the remaining wiring.")
+
+
+# Settings whose artifact and kernels exist and are covered by tests, but that the
+# engine does not read yet. Deleting a name here is the last step of wiring it.
+_AWAITING_ENGINE = ("MTP_ENABLED", "LM_HEAD_HOST_OFFLOAD")
 
 
 # ── defaults ─────────────────────────────────────────────────────────────────
@@ -342,6 +389,16 @@ def apply_defaults(environ: MutableMapping[str, str] | None = None) -> None:
     if "ACTION_GRAMMAR" in env and not get_bool("ACTION_GRAMMAR", environ=env):
         env.setdefault("MTP_ACTION_GRAMMAR", "0")
         env.setdefault("GRAMMAR_SPARSE_HEAD", "0")
+    # int4 keeps BF16 activations, so the FP8-fused projections it cannot express are
+    # off: the grammar sparse head and the phase-adaptive draft head both project
+    # through FP8 output rows, and MTP action-grammar masking needs the latter. None
+    # of them is a saving on a card that cannot hold the FP8 path anyway.
+    if (env.get("WEIGHT_QUANT") or "fp8").lower() == "int4":
+        for name in ("GRAMMAR_SPARSE_HEAD", "PHASE_ADAPTIVE_DRAFT", "MTP_ACTION_GRAMMAR"):
+            if name in env and not is_disabled(env[name]):
+                raise ValueError(f"WEIGHT_QUANT=int4 requires {name}=0: the int4 path keeps BF16 "
+                                 f"activations and has no FP8 projection kernel")
+            env[name] = "0"
     for setting in SETTINGS:
         if setting.default is not None:
             env.setdefault(setting.name, setting.default)

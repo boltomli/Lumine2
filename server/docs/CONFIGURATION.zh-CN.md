@@ -514,6 +514,12 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">预填充注意力后端，可选 fa3（Hopper）、fa2 或 portable（PyTorch SDPA /<wbr> Triton）。默认在 ROCm 上使用 portable，在 SM90 上使用 fa3，在其他 GPU 上使用 fa2（未安装 flash-attn 时回退为 portable）。</td>
     </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">WEIGHT_<wbr>QUANT</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">int4</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">fp8</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">所服务权重的精度：fp8（原引擎路径）或 int4（由 `python -m sash.quant_<wbr>int4 convert` 生成的仿射 group-64 产物）。int4 把常驻权重从约 9.9 GiB 降到约 5.0 GiB，这是 6-8 GB 显卡可用的前提；代价是少量输出质量与每个 token 的延迟。</td>
+    </tr>
   </tbody>
 </table>
 
@@ -576,6 +582,24 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">将 embed_<wbr>tokens 驻留在零拷贝锁页主机内存中（通过 cudaHostGetDevicePointer），可节省约 2 GB 显存且兼容 CUDA Graph。 <em>（高级）</em></td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">EMBED_<wbr>HOST_<wbr>DTYPE</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code> | <code style="white-space: normal; overflow-wrap: anywhere;">int4</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">PINNED_<wbr>EMBED_<wbr>OFFLOAD=1 时主机驻留 embed_<wbr>tokens 的精度：auto（WEIGHT_<wbr>QUANT=int4 时用 int4，否则 bf16）、bf16（主机 1.94 GB，显存 0）或 int4（主机 0.55 GB，显存 0，需要 int4 权重产物）。 <em>（高级）</em></td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">MTP_<wbr>ENABLED</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">1</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">推测解码（MTP）头。在显存受限的显卡上关闭可省去 0.46 GB 的草稿头及其缓存；目标模型仍按每步一个 token 解码。 <em>（高级）</em></td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">LM_<wbr>HEAD_<wbr>HOST_<wbr>OFFLOAD</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">将输出头驻留在锁页主机内存中，每步只搬运语法候选行（约 475 行、约 1 MiB），可节省 0.55 GB 显存。需要 ACTION_<wbr>GRAMMAR=1 且 GRAMMAR_<wbr>SPARSE_<wbr>HEAD=1。 <em>（高级）</em></td>
     </tr>
   </tbody>
 </table>

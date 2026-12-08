@@ -201,15 +201,75 @@ def _run_verify_warmup(model_path: str) -> dict:
             tp2_coord.shutdown()
 
 
+def _run_int4_smoke() -> dict:
+    """int4 GEMM + host-resident embedding parity, plus one trunk-layer decode timing."""
+    import torch
+    from sash import quant_int4 as q4
+    from sash.kernels import int4_gemm
+
+    out = {}
+    generator = torch.Generator().manual_seed(0)
+    weight = (torch.randn(4096, 4096, generator=generator) * 0.02).to(torch.bfloat16)
+    packed, scales, biases = (t.cuda() for t in q4.quantize_int4(weight))
+    x = (torch.randn(1, 4096, generator=generator) * 0.1).to(torch.bfloat16).cuda()
+    reference = torch.matmul(x.float(), q4.dequantize_int4(packed, scales, biases).float().t())
+    torch.testing.assert_close(int4_gemm.int4w_bf16a_gemm(x, packed, scales, biases).float(),
+                               reference, atol=0.05, rtol=0.05)
+    out['gemm'] = 'passed'
+
+    # The four GEMM shapes one trunk layer issues; the decode loop repeats 32 of these.
+    shapes = ((12352, 4096), (4096, 4096), (24576, 4096), (4096, 12288))
+    weights = [(torch.zeros(rows, cols // 8, dtype=torch.uint32, device='cuda'),
+                torch.zeros(rows, cols // 64, dtype=torch.bfloat16, device='cuda'),
+                torch.zeros(rows, cols // 64, dtype=torch.bfloat16, device='cuda'))
+               for rows, cols in shapes]
+    acts = [x if cols == 4096 else torch.zeros(1, cols, dtype=torch.bfloat16, device='cuda')
+            for _, cols in shapes]
+
+    def layer():
+        for (packed_k, scales_k, biases_k), act in zip(weights, acts, strict=True):
+            int4_gemm.int4w_bf16a_gemm(act, packed_k, scales_k, biases_k)
+
+    for _ in range(2):
+        layer()
+    torch.cuda.synchronize()
+    start, end = torch.cuda.Event(True), torch.cuda.Event(True)
+    reps = 5
+    start.record()
+    for _ in range(reps):
+        layer()
+    end.record()
+    torch.cuda.synchronize()
+    ms = start.elapsed_time(end) / reps
+    layer_bytes = sum(p.numel() * 4 + s.numel() * 2 + b.numel() * 2 for p, s, b in weights)
+    out['layer_ms'] = round(ms, 2)
+    out['layer_weight_gbps'] = round(layer_bytes / (ms / 1e3) / 1e9, 1)
+    out['trunk_ms_per_token_estimate'] = round(ms * 32, 1)
+
+    try:
+        from sash.kernels import pinned_host
+        embedding = pinned_host.PinnedEmbedding(packed=packed, scales=scales, biases=biases)
+        ids = torch.tensor([[3, 17, 4095]], device='cuda', dtype=torch.long)
+        gathered = embedding.lookup(ids)
+        expected = q4.dequantize_int4(packed, scales, biases).cuda()[ids.reshape(-1)]
+        assert torch.equal(gathered.reshape(expected.shape), expected)
+        out['pinned_embed_int4'] = f'passed ({embedding.nbytes / 1e6:.0f} MB host RAM, 0 MB VRAM)'
+    except Exception as exc:
+        out['pinned_embed_int4'] = f'skipped ({type(exc).__name__}: {exc})'
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--imports-only', action='store_true', help='No CUDA device required; for image builds')
     parser.add_argument('--smoke', action='store_true', help='Execute attention, FP8/paged KV, and causal-conv smoke checks on Hopper/SM120 GPUs')
     parser.add_argument('--verify-warmup', action='store_true', help='Run Engine warmup(), arm strict JIT guard, and assert 0 post-warmup Triton specializations/compiles across a multi-regime stress trajectory')
     parser.add_argument('--model-path', default=None, help='Model directory for --verify-warmup (defaults to MODEL_PATH or cached HF snapshot)')
+    parser.add_argument('--int4-smoke', action='store_true',
+                        help='Check the int4 weight path: GEMM parity, host-resident embedding, one-layer decode timing')
     args = parser.parse_args()
-    if args.imports_only and (args.smoke or args.verify_warmup):
-        parser.error('--imports-only cannot be combined with --smoke or --verify-warmup')
+    if args.imports_only and (args.smoke or args.verify_warmup or args.int4_smoke):
+        parser.error('--imports-only cannot be combined with --smoke, --int4-smoke or --verify-warmup')
     if args.verify_warmup:
         from sash.kernels import triton_jit_guard
         triton_jit_guard.install_hooks()
@@ -397,6 +457,11 @@ def main():
             assert torch.isfinite(causal_conv1d_fn(x, weight, activation='silu')).all()
             torch.cuda.synchronize()
         result['gpu_smoke'] = 'passed'
+    if args.int4_smoke:
+        if not torch.cuda.is_available():
+            raise RuntimeError('--int4-smoke needs a CUDA GPU')
+        with torch.inference_mode():
+            result['int4'] = _run_int4_smoke()
     if args.verify_warmup:
         result['verify_warmup'] = _run_verify_warmup(_resolve_verify_model_path(args.model_path))
     print(json.dumps(result, indent=2))

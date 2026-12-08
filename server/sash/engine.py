@@ -43,7 +43,7 @@ from sash.cpu_layout import insert_vision, install as _install_cpu_layout
 from sash.kernels.decode_gemm_bk import (
     fp8a_decode_gemm,
     fp8a_decode_gemm_part,
-    fp8w_bf16a_gemm,
+    fp8w_bf16a_gemm as _fp8w_bf16a_gemm,
     gdn_norm4_fp8_row,
     gemma_rms_norm_fp8_row,
     is_fused_fp8_decode_enabled,
@@ -52,6 +52,9 @@ from sash.kernels.decode_gemm_bk import (
     splitk_add_gemma_rms_norm_bf16,
     splitk_add_rms_norm_fp8,
 )
+from sash import quant_int4 as q4
+from sash.kernels.int4_gemm import gather_int4_rows, int4w_bf16a_gemm
+from sash.kernels.pinned_host import PinnedEmbedding
 from sash.kernels.kv_backend import make_kv_backend
 from sash.kernels.pinned_embed import PinnedBF16Embedding, embed_lookup_pinned_bf16
 from sash.kernels.tp2_p2p import (
@@ -75,6 +78,70 @@ DEVICE = f"cuda:{TP_RANK}" if TP_SIZE > 1 else "cuda"
 if TP_SIZE > 1 and torch.cuda.is_available():
     torch.cuda.set_device(TP_RANK)
 DTYPE  = torch.bfloat16
+
+# ── weight precision ────────────────────────────────────────────────────────
+# `WEIGHT_QUANT=fp8` is the shipped path: BF16 checkpoint on disk, FP8 weights on
+# the device, FP8-activation fused epilogues everywhere. `WEIGHT_QUANT=int4`
+# serves the `sash.quant_int4` artifact instead: 0.5625 byte/weight, activations
+# stay BF16, and the FP8-activation epilogues are bypassed (the BF16 equivalents
+# in kernels.py are reused). See server/docs/INT4.md.
+WEIGHT_QUANT = (config.get_str("WEIGHT_QUANT") or "fp8").lower()
+INT4 = WEIGHT_QUANT == "int4"
+if INT4 and TP_SIZE != 1:
+    raise RuntimeError("WEIGHT_QUANT=int4 serves a single GPU; TP2 sharding of the int4 "
+                       "artifact is not implemented (set TP_SIZE=1)")
+
+
+class _W4:
+    """An int4 weight matrix: packed codes plus per-(row, group) BF16 scale/bias.
+
+    Instances occupy the historical `*_fp8` / `*_s` weight slots of a layer
+    namespace (`lw.qkv_fp8`, `lw.gateup_fp8`, ...), with `_s` set to None. Those
+    names are kept so the whole eager decode/prefill path stays one piece of code;
+    `fp8w_bf16a_gemm`, `fp8_linear` and `fp8_linear_tensor` dispatch on the type of
+    whatever reaches them.
+    """
+
+    __slots__ = ("packed", "scales", "biases", "shape")
+
+    def __init__(self, packed, scales, biases):
+        self.packed = packed
+        self.scales = scales
+        self.biases = biases
+        self.shape = (packed.shape[0], packed.shape[1] * q4.PACK)
+
+    def __repr__(self) -> str:
+        return f"_W4{self.shape} ({self.nbytes / 2**20:.1f} MiB)"
+
+    @property
+    def nbytes(self) -> int:
+        return (self.packed.numel() * self.packed.element_size()
+                + self.scales.numel() * 2 + self.biases.numel() * 2)
+
+    def rows(self, ids: torch.Tensor) -> "_W4":
+        """Row subset (the draft-head shortlist), gathered on the weight's device."""
+        return _W4(*gather_int4_rows(self.packed, self.scales, self.biases, ids))
+
+
+def fp8w_bf16a_gemm(x, w, s=None):
+    """Dense linear on BF16 activations, dispatching on the weight handle.
+
+    Shadows the FP8 kernel of the same name: `w` is an FP8 tensor with a
+    per-column scale `s`, an int4 `_W4`, or a plain BF16 matrix (the vision
+    tower's `linear_fc2`, whose K=4304 does not divide into int4 groups).
+    """
+    if type(w) is _W4:
+        return int4w_bf16a_gemm(x, w.packed, w.scales, w.biases)
+    if w.dtype == torch.bfloat16:
+        return F.linear(x, w)
+    return _fp8w_bf16a_gemm(x, w, s)
+
+
+def _dequant_act(x_fp8, scale_a):
+    """FP8 activation + row scale → the BF16 activation the int4 path consumes."""
+    x2d = x_fp8.reshape(-1, x_fp8.shape[-1])
+    scale = scale_a.reshape(-1, 1) if scale_a.numel() == x2d.shape[0] else scale_a.reshape(1, 1)
+    return (x2d.to(DTYPE) * scale.to(DTYPE)).reshape(x_fp8.shape)
 
 # ── geometry (derived from model config) ──────────────────────────────────────
 def _load_geometry(model_path):
@@ -245,6 +312,10 @@ def fp8_linear_tensor(x_fp8, scale_a, w_fp8, scale_s):
     or BF16 W8A16 matmul fallback on GPUs without hardware FP8 MMA (e.g. AMD RDNA3)."""
     shape = x_fp8.shape
     x2d   = x_fp8.reshape(-1, shape[-1])
+    if type(w_fp8) is _W4 or w_fp8.dtype == torch.bfloat16:
+        # int4 (or a dense BF16 matrix such as the vision tower's linear_fc2).
+        return fp8w_bf16a_gemm(_dequant_act(x_fp8, scale_a), w_fp8, scale_s).reshape(
+            *shape[:-1], w_fp8.shape[0])
     if _SUPPORTS_FP8_MM:
         out = torch._scaled_mm(
             x2d, w_fp8.t(), scale_a=scale_a, scale_b=scale_s,
@@ -295,6 +366,13 @@ def _fp8_linear_or_raw(x_fp8, scale_a, w_fp8, scale_s, raw_ok: bool = False):
     x2d   = x_fp8.reshape(-1, shape[-1])
     M, K  = x2d.shape
     N     = w_fp8.shape[0]
+    if type(w_fp8) is _W4 or w_fp8.dtype == torch.bfloat16:
+        if raw_ok:
+            raise NotImplementedError(
+                "WEIGHT_QUANT=int4 keeps BF16 activations, so the deferred FP8 scale "
+                "epilogue (raw output + scale_a/scale_b fusion) has no int4 form")
+        return fp8w_bf16a_gemm(_dequant_act(x_fp8, scale_a), w_fp8, scale_s).reshape(
+            *shape[:-1], N)
     if _use_tens_f32_fp8(M, K, N) and scale_a.numel() == M and scale_s.numel() == N:
         raw = _fp8_mm_raw(x2d, w_fp8)
         if raw_ok:
@@ -311,6 +389,18 @@ def _fp8_linear_or_raw(x_fp8, scale_a, w_fp8, scale_s, raw_ok: bool = False):
 
 def fp8_linear(x_fp8, scale_a, w_fp8, scale_s):
     return _fp8_linear_or_raw(x_fp8, scale_a, w_fp8, scale_s, raw_ok=False)
+
+
+def _act_linear(x, scale_a, w, scale_s):
+    """Linear on either an FP8-quantized activation `(x, scale_a)` or a BF16 activation.
+
+    The prefill helpers are shared by both weight modes: `WEIGHT_QUANT=fp8` hands them
+    the FP8 activation its fused epilogues produce, `int4` hands them BF16 and passes
+    `scale_a=None`.
+    """
+    if scale_a is None:
+        return fp8w_bf16a_gemm(x, w, scale_s)
+    return fp8_linear(x, scale_a, w, scale_s)
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 MROPE_SECTION = [11, 11, 10]   # splits ROT_DIMS//2=32 freqs for t/h/w
@@ -407,6 +497,18 @@ def gemma_norm(x, w):
 # ── weights ───────────────────────────────────────────────────────────────────
 class W: pass   # plain namespace
 
+def _weight_mb(w) -> float:
+    """Payload size of a weight handle, for the draft-head log lines."""
+    return w.nbytes / 1e6 if type(w) is _W4 else w.numel() / 1e6
+
+
+def _gather_lm_head_rows(src, src_s, idx):
+    """Rows `idx` of lm_head as (weights, fp8 scale) — an int4 handle or FP8 pair."""
+    if type(src) is _W4:
+        return src.rows(idx), None
+    return src[idx].contiguous(), src_s[:, idx].contiguous()
+
+
 def _load_draft_head(w, lm_fp8_full=None, lm_s_full=None, tp_rank: int = 0, tp_size: int = 1):
     """Gather the MTP draft head's shortlist rows out of the full lm_head.
 
@@ -441,11 +543,10 @@ def _load_draft_head(w, lm_fp8_full=None, lm_s_full=None, tp_rank: int = 0, tp_s
         return
     idx = torch.tensor(ids, dtype=torch.long, device=DEVICE)
     w.draft_ids    = idx
-    w.draft_lm_fp8 = src_fp8[idx].contiguous()
-    w.draft_lm_s   = src_s[:, idx].contiguous()
+    w.draft_lm_fp8, w.draft_lm_s = _gather_lm_head_rows(src_fp8, src_s, idx)
     if tp_rank == 0:
         print(f"[draft head] shortlist K={len(ids)} "
-              f"({w.draft_lm_fp8.numel()/1e6:.1f} MB vs {src_fp8.numel()/1e6:.0f} MB full), "
+              f"({_weight_mb(w.draft_lm_fp8):.1f} MB vs {_weight_mb(src_fp8):.0f} MB full), "
               f"corpus coverage {meta.get('coverage', float('nan'))*100:.4f}%")
     _load_reasoning_draft_head(w, src_fp8, src_s, tp_rank=tp_rank, tp_size=tp_size)
 
@@ -492,10 +593,9 @@ def _load_reasoning_draft_head(w, src_fp8, src_s, tp_rank: int = 0, tp_size: int
         return
     idx = torch.tensor(ids, dtype=torch.long, device=DEVICE)
     w.reason_draft_ids = idx
-    w.reason_draft_lm_fp8 = src_fp8[idx].contiguous()
-    w.reason_draft_lm_s = src_s[:, idx].contiguous()
+    w.reason_draft_lm_fp8, w.reason_draft_lm_s = _gather_lm_head_rows(src_fp8, src_s, idx)
     print(f"[reasoning draft head] shortlist K={len(ids)} "
-          f"({w.reason_draft_lm_fp8.numel()/1e6:.1f} MB vs {src_fp8.numel()/1e6:.0f} MB full)")
+          f"({_weight_mb(w.reason_draft_lm_fp8):.1f} MB vs {_weight_mb(src_fp8):.0f} MB full)")
 
 class _Checkpoint:
     """Lazy view of a safetensors checkpoint.
@@ -530,10 +630,197 @@ class _Checkpoint:
 def _embed(w, ids):
     if isinstance(w.embed, PinnedBF16Embedding):
         return embed_lookup_pinned_bf16(ids, w.embed)
+    if isinstance(w.embed, PinnedEmbedding):
+        return w.embed.lookup(ids)
+    if type(w.embed) is _W4:
+        # Device-resident int4 table: dequantize only the rows this call needs.
+        idx = ids.reshape(-1)
+        rows = q4.dequantize_int4(w.embed.packed.index_select(0, idx),
+                                  w.embed.scales.index_select(0, idx),
+                                  w.embed.biases.index_select(0, idx), dtype=DTYPE)
+        return rows.reshape(*ids.shape, w.embed.shape[1])
     return F.embedding(ids, w.embed)
 
 
+def _int4_cat(read, keys):
+    """Row-wise fusion of int4 matrices, matching load_weights' FP8 concatenations."""
+    return _W4(*q4.cat_int4_rows([q4.load_int4_triple(read, key, DEVICE) for key in keys]))
+
+
+def _load_weights_int4(path):
+    """Assemble the `_W4` weight namespace from a `sash.quant_int4` artifact.
+
+    Mirrors `load_weights` (FP8) but reads pre-quantized tensors instead of
+    building FP8 weights at load: `<module>.weight` is the U32 packed code matrix,
+    with `<module>.scales` / `<module>.biases` alongside it. Matrices the FP8 path
+    fuses (q/k/v, gate/up, in_proj_qkv/z/b/a) are fused here too, on the packed
+    codes. Tensors whose K does not divide into 64-wide groups — the vision
+    tower's `linear_fc2` (K=4304) — stay dense BF16, and `fp8w_bf16a_gemm` handles
+    both kinds through `_W4`.
+
+    Uses roughly 5.2 GiB of VRAM for the published checkpoint (trunk 3.7 GiB,
+    output head 0.55, vision 0.43, KV cache on top), which is what makes an 8 GB
+    card work and a 6 GB card work when `embed_tokens` is host-resident.
+    """
+    if TP_SIZE != 1:
+        raise RuntimeError("WEIGHT_QUANT=int4 supports TP_SIZE=1 only")
+    sd = _Checkpoint(path)
+    cfg = json.loads((Path(path) / "config.json").read_text(encoding="utf-8"))
+    if not (cfg.get(q4.QUANTIZATION_KEY) or cfg.get("quantization")):
+        raise RuntimeError(f"{path} is not an int4 artifact (config.json has no quantization "
+                           f"block). Convert it with `python -m sash.quant_int4 convert`.")
+    read = sd.__getitem__
+
+    def dense(key):
+        return sd[key].to(DTYPE).to(DEVICE)
+
+    def q4w(key):
+        return _W4(*q4.load_int4_triple(read, key, DEVICE))
+
+    w = W()
+    w.tp_rank, w.tp_size = 0, 1
+
+    # ── embed_tokens: device int4, or zero-copy from pinned host RAM ──────────
+    embed_key = "model.language_model.embed_tokens.weight"
+    embed_dtype = (config.get_str("EMBED_HOST_DTYPE") or "auto").lower()
+    if config.get_bool("PINNED_EMBED_OFFLOAD"):
+        try:
+            if embed_dtype == "bf16":
+                packed, scales, biases = q4.load_int4_triple(read, embed_key)   # CPU
+                host = torch.empty((packed.shape[0], HIDDEN), dtype=DTYPE)
+                for r0 in range(0, packed.shape[0], 8192):
+                    r1 = min(r0 + 8192, packed.shape[0])
+                    host[r0:r1] = q4.dequantize_int4(packed[r0:r1], scales[r0:r1],
+                                                     biases[r0:r1], dtype=DTYPE)
+                del packed, scales, biases
+                w.embed = PinnedBF16Embedding(host)
+            else:
+                if embed_dtype not in ("auto", "int4"):
+                    raise ValueError(f"EMBED_HOST_DTYPE={embed_dtype!r} is not host-resident int4")
+                packed, scales, biases = q4.load_int4_triple(read, embed_key)   # CPU
+                w.embed = PinnedEmbedding(packed=packed, scales=scales, biases=biases)
+            print(f"[sash] int4 embed_tokens resident in pinned host RAM "
+                  f"({w.embed.nbytes / 2**20:.0f} MiB host, 0 MiB VRAM)", flush=True)
+        except Exception as exc:
+            print(f"[sash] pinned int4 embed_tokens unavailable ({exc}); keeping it on the device",
+                  flush=True)
+            w.embed = q4w(embed_key)
+    else:
+        w.embed = q4w(embed_key)
+
+    w.norm = dense("model.language_model.norm.weight")
+    lm_key = "lm_head.weight" if "lm_head.weight" in sd else embed_key
+    w.lm_fp8, w.lm_s = q4w(lm_key), None
+    _load_draft_head(w)
+
+    w.layers = []
+    for i in range(N_LAYERS):
+        lp = f"model.language_model.layers.{i}."
+        lw = W()
+        lw.norm1 = dense(lp + "input_layernorm.weight")
+        lw.norm2 = dense(lp + "post_attention_layernorm.weight")
+        lw.gateup_fp8 = _int4_cat(read, (lp + "mlp.gate_proj.weight", lp + "mlp.up_proj.weight"))
+        lw.down_fp8 = q4w(lp + "mlp.down_proj.weight")
+        lw.gateup_s = lw.down_s = None
+        if i in ATTN_LAYERS:
+            ap = lp + "self_attn."
+            lw.qkv_fp8 = _int4_cat(read, (ap + "q_proj.weight", ap + "k_proj.weight",
+                                          ap + "v_proj.weight"))
+            lw.o_fp8 = q4w(ap + "o_proj.weight")
+            lw.qkv_s = lw.o_s = None
+            lw.qn = dense(ap + "q_norm.weight")
+            lw.kn = dense(ap + "k_norm.weight")
+        else:
+            dp = lp + "linear_attn."
+            # tp_size=1 shard_gdn_qkv is the identity, so the row order matches the artifact.
+            lw.conv_w = shard_gdn_qkv(sd[dp + "conv1d.weight"].squeeze(1), DN_KEY_HEADS,
+                                      DN_VAL_HEADS, DN_DIM, 0, 1).to(DTYPE).to(DEVICE)
+            lw.A_log = dense(dp + "A_log")
+            lw.dt = dense(dp + "dt_bias")
+            lw.normw = dense(dp + "norm.weight")
+            in_parts = [q4.load_int4_triple(read, dp + f, DEVICE) for f in
+                        ("in_proj_qkv.weight", "in_proj_z.weight",
+                         "in_proj_b.weight", "in_proj_a.weight")]
+            lw.in_fp8 = _W4(*q4.cat_int4_rows(in_parts))
+            lw.in_s = None
+            lw.in_split = tuple(part[0].shape[0] for part in in_parts)
+            lw.out_fp8 = q4w(dp + "out_proj.weight")
+            lw.out_s = None
+        w.layers.append(lw)
+
+    # ── MTP draft head ───────────────────────────────────────────────────────
+    mp = "mtp."
+    if any(key.startswith(mp) for key in sd):
+        w.mtp = W()
+        w.mtp.pre_fc_norm_h = dense(mp + "pre_fc_norm_hidden.weight")
+        w.mtp.pre_fc_norm_e = dense(mp + "pre_fc_norm_embedding.weight")
+        w.mtp.fc_fp8, w.mtp.fc_s = q4w(mp + "fc.weight"), None
+        w.mtp.norm1 = dense(mp + "layers.0.input_layernorm.weight")
+        w.mtp.norm2 = dense(mp + "layers.0.post_attention_layernorm.weight")
+        ap = mp + "layers.0.self_attn."
+        w.mtp.qkv_fp8 = _int4_cat(read, (ap + "q_proj.weight", ap + "k_proj.weight",
+                                        ap + "v_proj.weight"))
+        w.mtp.o_fp8 = q4w(ap + "o_proj.weight")
+        w.mtp.qkv_s = w.mtp.o_s = None
+        w.mtp.qn = dense(ap + "q_norm.weight")
+        w.mtp.kn = dense(ap + "k_norm.weight")
+        w.mtp.gateup_fp8 = _int4_cat(read, (mp + "layers.0.mlp.gate_proj.weight",
+                                           mp + "layers.0.mlp.up_proj.weight"))
+        w.mtp.down_fp8 = q4w(mp + "layers.0.mlp.down_proj.weight")
+        w.mtp.gateup_s = w.mtp.down_s = None
+        w.mtp.norm = dense(mp + "norm.weight")
+    else:
+        raise RuntimeError(
+            "This int4 artifact has no MTP draft head (converted with --drop-mtp). "
+            "Re-convert without --drop-mtp: dropping it also needs the MTP-off decode "
+            "path, which is not implemented yet (MTP_ENABLED=0 still raises).")
+
+    # ── vision tower ─────────────────────────────────────────────────────────
+    vp = "model.visual."
+    if any(key.startswith(vp) for key in sd):
+        vcfg = cfg.get("vision_config", {})
+        w.vit = W()
+        w.vit.hidden = vcfg["hidden_size"]
+        w.vit.heads = vcfg["num_heads"]
+        w.vit.depth = vcfg["depth"]
+        w.vit.merge = vcfg["spatial_merge_size"]
+        w.vit.tp_sharded = False
+        w.vit.local_heads = w.vit.heads
+        w.vit.patch_w = sd[vp + "patch_embed.proj.weight"].to(DTYPE).to(DEVICE).flatten(1)
+        w.vit.patch_b = dense(vp + "patch_embed.proj.bias")
+        w.vit.pos_emb = dense(vp + "pos_embed.weight")
+        w.vit.blocks = []
+        for i in range(w.vit.depth):
+            bp = vp + f"blocks.{i}."
+            vb = W()
+            vb.n1w, vb.n1b = dense(bp + "norm1.weight"), dense(bp + "norm1.bias")
+            vb.n2w, vb.n2b = dense(bp + "norm2.weight"), dense(bp + "norm2.bias")
+            vb.qkv_fp8, vb.qkv_s = q4w(bp + "attn.qkv.weight"), None
+            vb.qkv_b = dense(bp + "attn.qkv.bias")
+            vb.proj_fp8, vb.proj_s = q4w(bp + "attn.proj.weight"), None
+            vb.proj_b = dense(bp + "attn.proj.bias")
+            vb.fc1_fp8, vb.fc1_s = q4w(bp + "mlp.linear_fc1.weight"), None
+            vb.fc1_b = dense(bp + "mlp.linear_fc1.bias")
+            # K=4304 is not a multiple of 64, so the artifact keeps this one dense.
+            vb.fc2_fp8, vb.fc2_s = dense(bp + "mlp.linear_fc2.weight"), None
+            vb.fc2_b = dense(bp + "mlp.linear_fc2.bias")
+            w.vit.blocks.append(vb)
+        mp2 = vp + "merger."
+        w.vit.mn_w, w.vit.mn_b = dense(mp2 + "norm.weight"), dense(mp2 + "norm.bias")
+        w.vit.mfc1_fp8, w.vit.mfc1_s = q4w(mp2 + "linear_fc1.weight"), None
+        w.vit.mfc1_b = dense(mp2 + "linear_fc1.bias")
+        w.vit.mfc2_fp8, w.vit.mfc2_s = q4w(mp2 + "linear_fc2.weight"), None
+        w.vit.mfc2_b = dense(mp2 + "linear_fc2.bias")
+    else:
+        w.vit = None
+
+    sd.close(); gc.collect()
+    return w
+
+
 def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
+    if INT4:
+        return _load_weights_int4(path)
     tp_size = TP_SIZE if tp_size is None else int(tp_size)
     tp_rank = TP_RANK if tp_rank is None else int(tp_rank)
     sd = _Checkpoint(path)
@@ -731,10 +1018,14 @@ class Req:
         self.rope_pos = 0
 
 # ── prefill helpers ───────────────────────────────────────────────────────────
-def attn_prefill(h_fp8, sa, lw, ex, i, rope_cos, rope_sin, kv_start, return_scaled: bool = False):
-    """kv_start: host-side cache offset for this chunk (== req.pos, prefill is eager)."""
-    B, T, _ = h_fp8.shape
-    qkv = fp8_linear(h_fp8, sa, lw.qkv_fp8, lw.qkv_s)
+def attn_prefill(h, sa, lw, ex, i, rope_cos, rope_sin, kv_start, return_scaled: bool = False):
+    """kv_start: host-side cache offset for this chunk (== req.pos, prefill is eager).
+
+    `sa=None` means `h` is a BF16 activation (WEIGHT_QUANT=int4); otherwise it is the
+    FP8 activation plus its row scale produced by the fused rmsnorm epilogue.
+    """
+    B, T, _ = h.shape
+    qkv = _act_linear(h, sa, lw.qkv_fp8, lw.qkv_s)
     v   = qkv[..., (LOCAL_Q_HEADS * 2 + LOCAL_KV_HEADS) * HEAD_DIM:].view(B, T, LOCAL_KV_HEADS, HEAD_DIM)
     ROT_HALF = ROT_DIMS // 2
     q, k, gate = fused_qk_norm_rope_prefill(
@@ -745,14 +1036,17 @@ def attn_prefill(h_fp8, sa, lw, ex, i, rope_cos, rope_sin, kv_start, return_scal
     q4 = q.view(B, T, LOCAL_Q_HEADS, HEAD_DIM)
     k4 = k.view(B, T, LOCAL_KV_HEADS, HEAD_DIM)
     out = ex.kv_backend.prefill_attn(ex, i, q4, k4, v, kv_start)
+    if INT4:
+        return fp8w_bf16a_gemm(fused_sigmoid_mul_bf16(out.reshape(B, T, -1), gate.view(B, T, -1)),
+                               lw.o_fp8, lw.o_s)
     out_fp8, sa2 = fused_sigmoid_mul_fp8(out.reshape(B, T, -1), gate.view(B, T, -1))
     return _fp8_linear_or_raw(out_fp8, sa2, lw.o_fp8, lw.o_s, raw_ok=return_scaled)
 
-def dn_prefill(h_fp8, sa, lw, ex, i, return_scaled: bool = False):
-    B, T, _ = h_fp8.shape
+def dn_prefill(h, sa, lw, ex, i, return_scaled: bool = False):
+    B, T, _ = h.shape
     qk_inner = LOCAL_DN_KEY_HEADS * DN_DIM
     v_inner  = LOCAL_DN_VAL_HEADS * DN_DIM
-    out = fp8_linear(h_fp8, sa, lw.in_fp8, lw.in_s)
+    out = _act_linear(h, sa, lw.in_fp8, lw.in_s)
     iqkv, iz, ib = lw.in_split
     qkv, z, b, a = out.split([iqkv, iz, ib, ib], dim=-1)
     conv, rec_in, *_ = ex.dn[i]
@@ -782,9 +1076,30 @@ def dn_prefill(h_fp8, sa, lw, ex, i, return_scaled: bool = False):
                                         output_final_state=True, initial_state=rec_in)
     rec_in.copy_(state)
     z4d   = z.view(B, T, LOCAL_DN_VAL_HEADS, DN_DIM)
+    if INT4:
+        # BF16 twin of fused_rms_norm_gated_fp8: per-head RMSNorm * w * silu(z).
+        gated = gemma_rms_norm(out.reshape(B * T, LOCAL_DN_VAL_HEADS, DN_DIM), lw.normw)
+        gated = gated * F.silu(z4d.reshape(B * T, LOCAL_DN_VAL_HEADS, DN_DIM))
+        return fp8w_bf16a_gemm(gated.view(B, T, v_inner), lw.out_fp8, lw.out_s)
     gated_fp8, sa2 = fused_rms_norm_gated_fp8(out.reshape(B * T, LOCAL_DN_VAL_HEADS, DN_DIM),
                                                z4d.reshape(B * T, LOCAL_DN_VAL_HEADS, DN_DIM), lw.normw)
     return _fp8_linear_or_raw(gated_fp8.view(B, T, v_inner), sa2, lw.out_fp8, lw.out_s, raw_ok=return_scaled)
+
+def _layer_prefill_step_int4(x, lw, ex, i, rope_cos, rope_sin, kv_start):
+    """One BF16-activation prefill layer for WEIGHT_QUANT=int4.
+
+    The FP8 path defers the residual add to fuse it with the next layer's norm; the
+    int4 path keeps BF16 activations, so the plain add + norm kernels are used and
+    `x` carries the full residual between layers (same shape as `layer_decode`).
+    """
+    h = gemma_rms_norm(x, lw.norm1)
+    h = (attn_prefill(h, None, lw, ex, i, rope_cos, rope_sin, kv_start)
+         if i in ATTN_LAYERS else dn_prefill(h, None, lw, ex, i))
+    h2 = fused_add_gemma_rms_norm(x, h, lw.norm2)
+    gate, up = fp8w_bf16a_gemm(h2, lw.gateup_fp8, lw.gateup_s).chunk(2, dim=-1)
+    down = fp8w_bf16a_gemm(fused_silu_mul_bf16(gate, up), lw.down_fp8, lw.down_s)
+    return x + down
+
 
 def _layer_prefill_step(x, prev_down, prev_sa, prev_sb, lw, ex, i, rope_cos, rope_sin, kv_start, defer_down: bool):
     B, T, D = x.shape
@@ -835,6 +1150,10 @@ def _layer_prefill_step(x, prev_down, prev_sa, prev_sb, lw, ex, i, rope_cos, rop
 
 def _prefill_layers(x, ex, rope_cos, rope_sin, kv_start, keep_tail: int = 1):
     B, T, D = x.shape
+    if INT4:
+        for i, lw in enumerate(ex.w.layers):
+            x = _layer_prefill_step_int4(x, lw, ex, i, rope_cos, rope_sin, kv_start)
+        return x
     prev_down = prev_sa = prev_sb = None
     for i, lw in enumerate(ex.w.layers):
         prev_down, prev_sa, prev_sb = _layer_prefill_step(
@@ -872,10 +1191,14 @@ def _populate_mtp_prefill_chunk(ex, e_tail, x_tail, rc_tail, rs_tail, max_tokens
         [gemma_rms_norm(e_in, mtp.pre_fc_norm_e), gemma_rms_norm(h_in, mtp.pre_fc_norm_h)],
         dim=-1,
     )
-    cat_fp8, sa0 = fp8_quant_act(cat)
-    h_fc = fp8_linear(cat_fp8, sa0, mtp.fc_fp8, mtp.fc_s)
-    h_n1_fp8, sa1 = fused_rms_norm_fp8(h_fc, mtp.norm1)
-    qkv = fp8_linear(h_n1_fp8, sa1, mtp.qkv_fp8, mtp.qkv_s)
+    if INT4:
+        h_fc = fp8w_bf16a_gemm(cat, mtp.fc_fp8, mtp.fc_s)
+        qkv = fp8w_bf16a_gemm(gemma_rms_norm(h_fc, mtp.norm1), mtp.qkv_fp8, mtp.qkv_s)
+    else:
+        cat_fp8, sa0 = fp8_quant_act(cat)
+        h_fc = fp8_linear(cat_fp8, sa0, mtp.fc_fp8, mtp.fc_s)
+        h_n1_fp8, sa1 = fused_rms_norm_fp8(h_fc, mtp.norm1)
+        qkv = fp8_linear(h_n1_fp8, sa1, mtp.qkv_fp8, mtp.qkv_s)
     v = qkv[..., (LOCAL_Q_HEADS * 2 + LOCAL_KV_HEADS) * HEAD_DIM :].view(1, M, LOCAL_KV_HEADS, HEAD_DIM)
     _, k = fused_qk_norm_rope(qkv, mtp.qn, mtp.kn, c_in, s_in, Q_HEADS=LOCAL_Q_HEADS, KV_HEADS=LOCAL_KV_HEADS)
     ex.mtp_kc[:, cur : cur + M].copy_(k.view(1, M, LOCAL_KV_HEADS, HEAD_DIM))
@@ -1067,7 +1390,7 @@ def decode_trunk_forward(x, w, ex, cos, sin):
     row-wise FP8 quantization epilogues.
     """
     B, T, _ = x.shape
-    if not (B == 1 and T == 4 and is_fused_fp8_decode_enabled(x.device)):
+    if INT4 or not (B == 1 and T == 4 and is_fused_fp8_decode_enabled(x.device)):
         down = None
         for i, lw in enumerate(w.layers):
             x, down = layer_decode(x, down, lw, ex, i, cos, sin)
@@ -1388,7 +1711,8 @@ def _vit_forward_eager(pixel_values, grid_thw, vit_w):
         cos, sin = _vit_rope(H, W, vit_w)
         cos = cos.repeat(T, 1); sin = sin.repeat(T, 1)
         if (
-            get_arch_profile(xi.device).vit_fp8_opt
+            not INT4
+            and get_arch_profile(xi.device).vit_fp8_opt
             and vit_w.hidden <= 2048
             and (vit_w.hidden // vit_w.heads) == 72
         ):
