@@ -29,6 +29,21 @@ def _scan(TOK, STATE, MAP, ORDINARY, TABLE, OUT,
 
 
 @triton.jit
+def _scan_1(TOK, STATE, MAP, ORDINARY, TABLE, OUT,
+            V: tl.constexpr, K: tl.constexpr, THOUGHT: tl.constexpr):
+    """Advance the DFA by exactly one token (the T=1 decode path)."""
+    state = tl.load(STATE)
+    token = tl.load(TOK)
+    valid_token = (token >= 0) & (token < V)
+    column = tl.load(MAP + token, valid_token, other=-1)
+    ordinary = tl.load(ORDINARY + token, valid_token, other=0)
+    edge = tl.load(TABLE + tl.maximum(state, 0) * K + tl.maximum(column, 0),
+                   (state >= 0) & (column >= 0), other=-1).to(tl.int32)
+    state = tl.where((state == THOUGHT) & ordinary, THOUGHT, edge)
+    tl.store(OUT, state)
+
+
+@triton.jit
 def _mask(LOGITS, STATES, MAP, ORDINARY, TABLE, OUT,
           V: tl.constexpr, K: tl.constexpr, THOUGHT: tl.constexpr,
           FALLBACK: tl.constexpr, B: tl.constexpr):
@@ -148,6 +163,18 @@ class DeviceActionGrammar:
                      V=self.vocab, K=self.columns, THOUGHT=self.thought, num_warps=1)
         return states
 
+    def scan_one(self, token):
+        """Advance the DFA by a single token; returns one state."""
+        states = torch.empty(1, dtype=torch.int32, device=token.device)
+        _scan_1[(1,)](token, self.state, self.mapping, self.ordinary, self.table, states,
+                      V=self.vocab, K=self.columns, THOUGHT=self.thought, num_warps=1)
+        return states
+
+    def constrain_one(self, logits, token):
+        """Constrain a single logit row with the state reached after `token`."""
+        states = self.scan_one(token)
+        return self.mask(logits, states), states
+
     def mask(self, logits, states):
         rows = logits.numel() // self.vocab
         if states.numel() != rows:
@@ -199,6 +226,17 @@ class DeviceActionGrammar:
         # Never let an invalid speculative suffix become the committed prefix.
         # The caller checks invalid_commit in its existing host metadata copy;
         # preserving state here is a fail-closed guard, not recovery/continuation.
+        self.state.copy_(torch.where(valid, selected, self.state))
+
+    def commit_one(self, states):
+        """Commit the state reached after the single confirmed token.
+
+        The T=1 path confirms exactly one token per step, so the committed
+        prefix is that token and the committed state is states[0].
+        """
+        selected = states.reshape(())
+        valid = (selected >= 0) & (selected < self.table.shape[0])
+        self.invalid_commit.logical_or_(~valid)
         self.state.copy_(torch.where(valid, selected, self.state))
 
     def project(self, hidden, tokens, weights, tp_ctx=None):

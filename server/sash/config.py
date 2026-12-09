@@ -61,6 +61,17 @@ SETTINGS: tuple[Setting, ...] = (
        "本地模型检查点目录，包含 config.json、safetensors 权重和分词器。启动服务时必须提供。"),
     _s("MAX_LEN", "int", "131072", MODEL, "KV cache capacity in tokens.",
        "KV 缓存容量，以 token 数计。"),
+    _s("PREFILL_CHUNK", "int", "2048", MODEL,
+       "Maximum number of prompt tokens processed per prefill chunk. This is the ceiling on the "
+       "prefill's transient activation memory: a 1800-token prompt prefilled in one chunk needs "
+       "several hundred MiB of scratch, which a nearly full card cannot hold and spills to host "
+       "memory (measured: 60 s of prefill instead of 3 s at 1280x720 on a 6 GB card). Lower it to "
+       "trade a little throughput for VRAM headroom; 0 disables chunking.",
+       "单次预填分块处理的最大 prompt token 数。它决定了预填阶段临时激活显存的上限：1800 token 的 "
+       "prompt 一次性预填需要数百 MiB 暂存空间，显存接近满载的显卡放不下时会溢出到内存"
+       "（实测在 6 GB 显卡上 1280x720 预填耗时 60 s 而非 3 s）。调小可以牺牲一点吞吐换取显存余量；"
+       "设为 0 表示不分块。",
+       advanced=True),
     _s("TRAIN_LEN", "int", "131072", MODEL,
        "Context length the checkpoint was fine-tuned at; RoPE is in-distribution up to here.",
        "模型微调时的上下文长度；在此长度以内，RoPE 位置编码处于训练分布范围内。",
@@ -227,9 +238,14 @@ SETTINGS: tuple[Setting, ...] = (
        "与每个 token 的延迟。",
        choices=("fp8", "int4")),
     _s("MTP_ENABLED", "bool", "1", HARDWARE,
-       "Speculative-decoding (MTP) head. Turn off to save the 0.46 GB draft head and its cache on a "
-       "memory-bound card; the target model still decodes one token per step.",
-       "推测解码（MTP）头。在显存受限的显卡上关闭可省去 0.46 GB 的草稿头及其缓存；目标模型仍按每步一个 token 解码。",
+       "Speculative-decoding (MTP) head. Turn off to serve an artifact converted with --drop-mtp, "
+       "or to save the draft head and its cache on a memory-bound card: the draft head is 130 MiB "
+       "in the int4 artifact and its cache is 4 MiB at MTP_KV_LEN=1024. With MTP off the target "
+       "model decodes one token per step instead of verifying up to four speculative ones, so a "
+       "reply takes more steps but the card keeps more VRAM headroom.",
+       "推测解码（MTP）头。关闭后可以加载用 --drop-mtp 转换的产物，或在显存受限的显卡上省下草稿头"
+       "及其缓存：int4 产物里草稿头占 130 MiB，MTP_KV_LEN=1024 时缓存占 4 MiB。关闭后目标模型每步"
+       "只解出一个 token，不再验证最多四个投机 token，因此回复的步数变多，但显卡能留出更多显存余量。",
        advanced=True),
     _s("LM_HEAD_HOST_OFFLOAD", "bool", "0", HARDWARE,
        "Keep the output head in pinned host RAM and gather only the grammar shortlist (~475 rows, "
@@ -365,7 +381,7 @@ def validate(environ=None) -> None:
 
 # Settings whose artifact and kernels exist and are covered by tests, but that the
 # engine does not read yet. Deleting a name here is the last step of wiring it.
-_AWAITING_ENGINE = ("MTP_ENABLED", "LM_HEAD_HOST_OFFLOAD")
+_AWAITING_ENGINE = ("LM_HEAD_HOST_OFFLOAD",)
 
 
 # ── defaults ─────────────────────────────────────────────────────────────────
@@ -399,6 +415,15 @@ def apply_defaults(environ: MutableMapping[str, str] | None = None) -> None:
     if is_disabled(env.get("DRAFT_VOCAB")):
         env.setdefault("PHASE_ADAPTIVE_DRAFT", "0")
         env.setdefault("MTP_ACTION_GRAMMAR", "0")
+    # MTP off means there is no draft head at all, so the proposal-side
+    # features have nothing to attach to: the phase-adaptive draft head, the
+    # MTP grammar masking and the local MTP prefill.
+    if not get_bool("MTP_ENABLED", environ=env):
+        for name in ("PHASE_ADAPTIVE_DRAFT", "MTP_ACTION_GRAMMAR", "MTP_LOCAL_PREFILL"):
+            if name in env and not is_disabled(env[name]):
+                raise ValueError(f"MTP_ENABLED=0 requires {name}=0: without a draft head there is "
+                                 f"nothing for it to attach to")
+            env[name] = "0"
     if "ACTION_GRAMMAR" in env and not get_bool("ACTION_GRAMMAR", environ=env):
         env.setdefault("MTP_ACTION_GRAMMAR", "0")
         env.setdefault("GRAMMAR_SPARSE_HEAD", "0")

@@ -142,22 +142,28 @@ def _run_verify_warmup(model_path: str) -> dict:
             if ex._step_kv_rows >= 2:
                 ex.truncate_step(req, 1)
 
-            _pf(0, min(128, ex.max_len - 64), skip_lm=False)
-            ex.temperature_phase.zero_()
-            ex._phase_cpu = False
-            if ex.action_grammar is not None:
-                ex.action_grammar.reset()
-            t_start = torch.tensor([[st.THOUGHT_START_ID]], dtype=torch.long, device=engine.DEVICE)
-            d = ex._ensure_mtp_prefill(req, t_start, None)
-            emitted, _, d = ex.decode_step_spec4(req, t_start, d)
-            bad_draft = torch.tensor([[st.IM_END_ID]], dtype=torch.long, device=engine.DEVICE)
-            if ex._phase_cpu and emitted:
-                conf = int(emitted[-1].item())
-                if conf not in (st.THOUGHT_END_ID, st.IM_END_ID, st.ACTION_END_ID):
-                    ex.decode_step_spec4(req, torch.tensor([[conf]], dtype=torch.long, device=engine.DEVICE), bad_draft)
-            if ex._phase_cpu:
-                ex.decode_step_spec4(req, torch.tensor([[st.THOUGHT_END_ID]], dtype=torch.long, device=engine.DEVICE), bad_draft)
-            ex._restore_slot(0)
+            if not getattr(ex, "mtp_enabled", True):
+                # MTP off: the single-token path has no draft head, so there
+                # is no speculative accept/reject rollback left to verify.
+                ex.reset()
+                torch.cuda.synchronize()
+            else:
+                _pf(0, min(128, ex.max_len - 64), skip_lm=False)
+                ex.temperature_phase.zero_()
+                ex._phase_cpu = False
+                if ex.action_grammar is not None:
+                    ex.action_grammar.reset()
+                t_start = torch.tensor([[st.THOUGHT_START_ID]], dtype=torch.long, device=engine.DEVICE)
+                d = ex._ensure_mtp_prefill(req, t_start, None)
+                emitted, _, d = ex.decode_step_spec4(req, t_start, d)
+                bad_draft = torch.tensor([[st.IM_END_ID]], dtype=torch.long, device=engine.DEVICE)
+                if ex._phase_cpu and emitted:
+                    conf = int(emitted[-1].item())
+                    if conf not in (st.THOUGHT_END_ID, st.IM_END_ID, st.ACTION_END_ID):
+                        ex.decode_step_spec4(req, torch.tensor([[conf]], dtype=torch.long, device=engine.DEVICE), bad_draft)
+                if ex._phase_cpu:
+                    ex.decode_step_spec4(req, torch.tensor([[st.THOUGHT_END_ID]], dtype=torch.long, device=engine.DEVICE), bad_draft)
+                ex._restore_slot(0)
             ex.reset()
             torch.cuda.synchronize()
 

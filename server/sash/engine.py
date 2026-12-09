@@ -28,6 +28,10 @@ from sash.kernels.attention_backend import (
 )
 from sash.kernels.gdn_t4 import (causal_conv1d_t4, gdn_t4,
                                       fused_rms_norm_gated_t4 as gdn_norm4_contiguous)
+from sash.kernels.gdn_t1 import (causal_conv1d_t1, gdn_t1,
+                                      fused_rms_norm_gated_t1 as gdn_norm1_contiguous)
+from sash.kernels.spec_sampler_exact_parallel import sample_t1
+from sash.kernels.phase_temperature import commit_verified_phase_one
 from sash.kernels.kernels import (gemma_rms_norm, rms_norm, fused_add_gemma_rms_norm,
                              fused_rms_norm_fp8, fused_add_rms_norm_fp8,
                              fp8_epilogue_scale, fused_add_rms_norm_fp8_scaled,
@@ -194,7 +198,12 @@ MODEL_MAX_POS = _geo["MODEL_MAX_POS"]  # base-model pretrain ceiling (262144 for
 # pretrain ceiling and is not narrowed by fine-tuning.
 TRAIN_LEN    = config.get_int("TRAIN_LEN")
 MAX_LEN      = config.get_int("MAX_LEN")
-PREFILL_CHUNK = 2048  # chunk long prefills to cap VRAM; streaming turns are typically << this
+# Chunk long prefills to cap VRAM; streaming turns are typically << this.  The
+# chunk size is the ceiling on the prefill's transient activation memory, so
+# on a card that is close to full it is the knob that decides whether a long
+# prompt stays in VRAM or spills to host memory.  PREFILL_CHUNK=0 disables
+# chunking entirely.
+PREFILL_CHUNK = config.get_int("PREFILL_CHUNK")
 
 # MTP KV is *speculative-step* granular, not token granular: one entry per mtp_graph
 # replay, i.e. ~3 per decode step plus one primer per started reply. Sizing
@@ -205,6 +214,11 @@ PREFILL_CHUNK = 2048  # chunk long prefills to cap VRAM; streaming turns are typ
 # _mtp_attn clamps rather than wrapping if a run ever exceeds it.  Raise for very long
 # sessions without resets.
 MTP_KV_LEN   = config.get_int("MTP_KV_LEN")
+
+# MTP_ENABLED=0 selects the non-speculative decode path: the draft head and
+# its KV cache are never allocated, and the target model emits one token per
+# decode step instead of verifying up to four speculative ones.
+MTP_ENABLED  = config.get_bool("MTP_ENABLED")
 
 # Split count for the fused T=4 decode attention, baked into the CUDA graph at capture.
 # A fixed value, not a tuned one: nsplit changes the accumulator reduction order and
@@ -716,7 +730,8 @@ def _load_weights_int4(path):
     w.norm = dense("model.language_model.norm.weight")
     lm_key = "lm_head.weight" if "lm_head.weight" in sd else embed_key
     w.lm_fp8, w.lm_s = q4w(lm_key), None
-    _load_draft_head(w)
+    if MTP_ENABLED:
+        _load_draft_head(w)
 
     w.layers = []
     for i in range(N_LAYERS):
@@ -759,7 +774,7 @@ def _load_weights_int4(path):
 
     # ── MTP draft head ───────────────────────────────────────────────────────
     mp = "mtp."
-    if any(key.startswith(mp) for key in sd):
+    if MTP_ENABLED and any(key.startswith(mp) for key in sd):
         w.mtp = W()
         w.mtp.pre_fc_norm_h = dense(mp + "pre_fc_norm_hidden.weight")
         w.mtp.pre_fc_norm_e = dense(mp + "pre_fc_norm_embedding.weight")
@@ -779,10 +794,12 @@ def _load_weights_int4(path):
         w.mtp.gateup_s = w.mtp.down_s = None
         w.mtp.norm = dense(mp + "norm.weight")
     else:
-        raise RuntimeError(
-            "This int4 artifact has no MTP draft head (converted with --drop-mtp). "
-            "Re-convert without --drop-mtp: dropping it also needs the MTP-off decode "
-            "path, which is not implemented yet (MTP_ENABLED=0 still raises).")
+        if MTP_ENABLED:
+            raise RuntimeError(
+                "This int4 artifact has no MTP draft head (converted with --drop-mtp). "
+                "Re-convert without --drop-mtp, or serve it with MTP_ENABLED=0 to use "
+                "the non-speculative single-token decode path.")
+        w.mtp = None
 
     # ── vision tower ─────────────────────────────────────────────────────────
     vp = "model.visual."
@@ -875,7 +892,8 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
             w._lm_s_cpu = lm_s_full.cpu()
     else:
         w.lm_fp8, w.lm_s = lm_fp8_full, lm_s_full
-    _load_draft_head(w, lm_fp8_full, lm_s_full, tp_rank=tp_rank, tp_size=tp_size)
+    if MTP_ENABLED:
+        _load_draft_head(w, lm_fp8_full, lm_s_full, tp_rank=tp_rank, tp_size=tp_size)
     del lm_fp8_full, lm_s_full
 
     w.layers = []
@@ -924,26 +942,35 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     # MTP head (FP8 projections, BF16 norms; attn & MLP sharded identically to trunk)
     mp = "mtp."
     ap = mp + "layers.0.self_attn."
-    w.mtp = W()
-    w.mtp.pre_fc_norm_h      = t(mp + "pre_fc_norm_hidden.weight")
-    w.mtp.pre_fc_norm_e      = t(mp + "pre_fc_norm_embedding.weight")
-    w.mtp.fc_fp8, w.mtp.fc_s = q(mp + "fc.weight")
-    w.mtp.norm1              = t(mp + "layers.0.input_layernorm.weight")
-    w.mtp.norm2              = t(mp + "layers.0.post_attention_layernorm.weight")
-    mq_fp8, mq_s = q_row_shard(ap + "q_proj.weight")
-    mk_fp8, mk_s = q_row_shard(ap + "k_proj.weight")
-    mv_fp8, mv_s = q_row_shard(ap + "v_proj.weight")
-    w.mtp.qkv_fp8 = torch.cat([mq_fp8, mk_fp8, mv_fp8], dim=0)
-    w.mtp.qkv_s   = torch.cat([mq_s,   mk_s,   mv_s  ], dim=1)
-    w.mtp.o_fp8, w.mtp.o_s  = q_col_shard(ap + "o_proj.weight")
-    w.mtp.qn                 = t(ap + "q_norm.weight")
-    w.mtp.kn                 = t(ap + "k_norm.weight")
-    mgate_fp8, mgate_s = q_row_shard(mp + "layers.0.mlp.gate_proj.weight")
-    mup_fp8,   mup_s   = q_row_shard(mp + "layers.0.mlp.up_proj.weight")
-    w.mtp.gateup_fp8 = torch.cat([mgate_fp8, mup_fp8], dim=0)
-    w.mtp.gateup_s   = torch.cat([mgate_s,   mup_s  ], dim=1)
-    w.mtp.down_fp8, w.mtp.down_s = q_col_shard(mp + "layers.0.mlp.down_proj.weight")
-    w.mtp.norm               = t(mp + "norm.weight")
+    has_mtp_head = any(k.startswith(mp) for k in sd)
+    if not has_mtp_head and MTP_ENABLED:
+        raise RuntimeError(
+            "This artifact has no MTP draft head. Re-convert without --drop-mtp, or "
+            "serve it with MTP_ENABLED=0 to use the non-speculative decode path.")
+    if has_mtp_head and MTP_ENABLED:
+        w.mtp = W()
+        w.mtp.pre_fc_norm_h      = t(mp + "pre_fc_norm_hidden.weight")
+        w.mtp.pre_fc_norm_e      = t(mp + "pre_fc_norm_embedding.weight")
+        w.mtp.fc_fp8, w.mtp.fc_s = q(mp + "fc.weight")
+        w.mtp.norm1              = t(mp + "layers.0.input_layernorm.weight")
+        w.mtp.norm2              = t(mp + "layers.0.post_attention_layernorm.weight")
+        mq_fp8, mq_s = q_row_shard(ap + "q_proj.weight")
+        mk_fp8, mk_s = q_row_shard(ap + "k_proj.weight")
+        mv_fp8, mv_s = q_row_shard(ap + "v_proj.weight")
+        w.mtp.qkv_fp8 = torch.cat([mq_fp8, mk_fp8, mv_fp8], dim=0)
+        w.mtp.qkv_s   = torch.cat([mq_s,   mk_s,   mv_s  ], dim=1)
+        w.mtp.o_fp8, w.mtp.o_s  = q_col_shard(ap + "o_proj.weight")
+        w.mtp.qn                 = t(ap + "q_norm.weight")
+        w.mtp.kn                 = t(ap + "k_norm.weight")
+        mgate_fp8, mgate_s = q_row_shard(mp + "layers.0.mlp.gate_proj.weight")
+        mup_fp8,   mup_s   = q_row_shard(mp + "layers.0.mlp.up_proj.weight")
+        w.mtp.gateup_fp8 = torch.cat([mgate_fp8, mup_fp8], dim=0)
+        w.mtp.gateup_s   = torch.cat([mgate_s,   mup_s  ], dim=1)
+        w.mtp.down_fp8, w.mtp.down_s = q_col_shard(mp + "layers.0.mlp.down_proj.weight")
+        w.mtp.norm               = t(mp + "norm.weight")
+    else:
+        w.mtp = None
+
 
     # ── ViT weights (present when model has a vision encoder) ────────────────
     vp = "model.visual."
@@ -1264,11 +1291,13 @@ def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
         use_mrope = False
 
     mtp_cap = getattr(ex, "_next_prefill_mtp_cap", None)
-    mtp_limit = (0 if not MTP_LOCAL_PREFILL
+    mtp_limit = (0 if (not MTP_LOCAL_PREFILL or not getattr(ex, "mtp_enabled", True))
                  else MTP_LOCAL_MAX_CHUNK if mtp_cap is None
                  else max(0, int(mtp_cap)))
 
-    if T <= PREFILL_CHUNK:
+    # PREFILL_CHUNK=0 means "no chunking": one chunk holds the whole prompt.
+    chunk = PREFILL_CHUNK if PREFILL_CHUNK > 0 else T
+    if T <= chunk:
         rope_cos, rope_sin = (build_rope_mrope(pos_ids) if use_mrope
                               else build_rope(T, offset=req.rope_pos))
         m_keep = min(T, mtp_limit + 1) if mtp_limit > 0 and T > 1 else 1
@@ -1281,8 +1310,8 @@ def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
         start_pos = req.rope_pos
         x_last = e_tail = rc_last = rs_last = None
         m_keep = 1
-        for c0 in range(0, T, PREFILL_CHUNK):
-            c1   = min(c0 + PREFILL_CHUNK, T)
+        for c0 in range(0, T, chunk):
+            c1   = min(c0 + chunk, T)
             x_c  = x[:, c0:c1].contiguous()
             rope_cos, rope_sin = (build_rope_mrope(pos_ids[:, c0:c1]) if use_mrope
                                   else build_rope(c1 - c0, offset=start_pos + c0))
@@ -1451,6 +1480,60 @@ def decode_trunk_forward(x, w, ex, cos, sin):
                 d_part, lw.down_s, x, w.layers[i + 1].norm1, d_sk, tp_ctx=tp_ctx)
         else:
             return splitk_add_gemma_rms_norm_bf16(d_part, lw.down_s, x, w.norm, d_sk, tp_ctx=tp_ctx)
+
+# ── T=1 decode helpers (MTP off) ─────────────────────────────────────────────
+def dn_decode_t1(h, lw, ex, i):
+    """One-token GDN decode: fused conv1d + gated delta rule + gated RMSNorm.
+
+    The state layout is the one gdn_t4 uses, so the same snapshots, evictions
+    and rollback helpers apply unchanged.
+    """
+    B = h.shape[0]
+    assert B == 1, "GDN T1 kernel supports the single-session executor only"
+    qk_inner = LOCAL_DN_KEY_HEADS * DN_DIM
+    v_inner = LOCAL_DN_VAL_HEADS * DN_DIM
+    conv, rec_in = ex.dn[i][0], ex.dn[i][1]
+    out = fp8w_bf16a_gemm(h, lw.in_fp8, lw.in_s)
+    iqkv, iz, ib = lw.in_split
+    qkv, z, b, a = out.split([iqkv, iz, ib, ib], dim=-1)
+    qkv_all = causal_conv1d_t1(qkv, conv, lw.conv_w)
+    q = qkv_all[..., :qk_inner].view(B, 1, LOCAL_DN_KEY_HEADS, DN_DIM)
+    k = qkv_all[..., qk_inner:2*qk_inner].view(B, 1, LOCAL_DN_KEY_HEADS, DN_DIM)
+    v = qkv_all[..., 2*qk_inner:].view(B, 1, LOCAL_DN_VAL_HEADS, DN_DIM)
+    out1 = gdn_t1(lw.A_log, a, b, lw.dt, q, k, v, rec_in, scale=DN_DIM ** -0.5)
+    gated = gdn_norm1_contiguous(out1, z, lw.normw)
+    res = fp8w_bf16a_gemm(gated.view(B, v_inner), lw.out_fp8, lw.out_s)
+    if getattr(ex, "tp_ctx", None) is not None:
+        ex.tp_ctx.allreduce_bf16_(res, channel="decode")
+    return res
+
+
+def layer_decode_t1(x, prev_down, lw, ex, i, cos, sin):
+    """One-token variant of layer_decode: same residual and MLP structure."""
+    if prev_down is None:
+        h = gemma_rms_norm(x, lw.norm1)
+    else:
+        h = fused_add_gemma_rms_norm(x, prev_down, lw.norm1)
+    if i in ATTN_LAYERS:
+        h = attn_decode(h, lw, ex, i, cos, sin)
+    else:
+        h = dn_decode_t1(h, lw, ex, i)
+    h2 = fused_add_gemma_rms_norm(x, h, lw.norm2)
+    gate, up = fp8w_bf16a_gemm(h2, lw.gateup_fp8, lw.gateup_s).chunk(2, dim=-1)
+    act = fused_silu_mul_bf16(gate, up)
+    down = fp8w_bf16a_gemm(act, lw.down_fp8, lw.down_s)
+    if getattr(ex, "tp_ctx", None) is not None:
+        ex.tp_ctx.allreduce_bf16_(down, channel="decode")
+    return x, down
+
+
+def decode_trunk_forward_t1(x, w, ex, cos, sin):
+    """Run all decode layers + final RMSNorm for one token -> hidden [B, 1, HIDDEN]."""
+    down = None
+    for i, lw in enumerate(w.layers):
+        x, down = layer_decode_t1(x, down, lw, ex, i, cos, sin)
+    return fused_add_gemma_rms_norm(x, down, w.norm)
+
 
 # ── MTP helpers ───────────────────────────────────────────────────────────────
 def _mtp_attn(h, ex, cos, sin):
@@ -1828,7 +1911,9 @@ class GraphExecutor:
             self.tp_ctx = None
         self.tp_size = TP_SIZE
         self.tp_rank = self.tp_ctx.rank if self.tp_ctx is not None else 0
-        self.mtp_action_grammar = config.get_bool("MTP_ACTION_GRAMMAR")
+        # MTP off: no draft head, no draft cache, one target token per step.
+        self.mtp_enabled = MTP_ENABLED
+        self.mtp_action_grammar = config.get_bool("MTP_ACTION_GRAMMAR") and self.mtp_enabled
         if self.mtp_action_grammar:
             from sash.kernels.action_grammar_gpu import validate_mtp_action_grammar
             validate_mtp_action_grammar(True, config.get_bool("ACTION_GRAMMAR"),
@@ -1889,9 +1974,18 @@ class GraphExecutor:
         rope_cos, rope_sin = build_rope(max_len)
         self.rope_cos  = rope_cos   # ring buffer: slot = pos % max_len
         self.rope_sin  = rope_sin
-        self.mtp_max_len = min(max_len, MTP_KV_LEN)   # step-granular, not token-granular
-        self.mtp_kc   = torch.zeros(1, self.mtp_max_len, LOCAL_KV_HEADS, HEAD_DIM, dtype=DTYPE, device=DEVICE)
-        self.mtp_vc   = torch.zeros(1, self.mtp_max_len, LOCAL_KV_HEADS, HEAD_DIM, dtype=DTYPE, device=DEVICE)
+        # With MTP off the draft KV cache is never allocated (4 MiB at
+        # MTP_KV_LEN=1024, 8 MiB at 2048).  The cursor stays a live tensor
+        # either way: the server reads it every turn to report and trim.
+        self.mtp_max_len = min(max_len, MTP_KV_LEN) if self.mtp_enabled else 0
+        if self.mtp_enabled:
+            self.mtp_kc = torch.zeros(1, self.mtp_max_len, LOCAL_KV_HEADS, HEAD_DIM,
+                                      dtype=DTYPE, device=DEVICE)
+            self.mtp_vc = torch.zeros(1, self.mtp_max_len, LOCAL_KV_HEADS, HEAD_DIM,
+                                      dtype=DTYPE, device=DEVICE)
+        else:
+            self.mtp_kc = None
+            self.mtp_vc = None
         self.mtp_seq  = torch.zeros(1, dtype=torch.int32, device=DEVICE)
         self._mtp_seq_cpu = 0
         self._last_step_accept_count = None
@@ -1904,19 +1998,24 @@ class GraphExecutor:
         self.tok           = torch.zeros(1, 4, dtype=torch.long, device=DEVICE)
         self.cos           = torch.zeros(4, ROT_DIMS, dtype=DTYPE, device=DEVICE)
         self.sin           = torch.zeros(4, ROT_DIMS, dtype=DTYPE, device=DEVICE)
-        self.mtp_cos       = torch.zeros(1, ROT_DIMS, dtype=DTYPE, device=DEVICE)
-        self.mtp_sin       = torch.zeros(1, ROT_DIMS, dtype=DTYPE, device=DEVICE)
-        self.mtp_hidden_in = torch.zeros(1, 1, HIDDEN, dtype=DTYPE, device=DEVICE)
-        self.mtp_tok_in    = torch.zeros(1, 1, dtype=torch.long, device=DEVICE)
-        # Proposal phases are speculative and never commit the target's phase.
-        self.mtp_phase_in = torch.zeros((), dtype=torch.bool, device=DEVICE)
-        self.mtp_phase_out = torch.zeros((), dtype=torch.bool, device=DEVICE)
-        if self.mtp_action_grammar:
-            self.mtp_grammar_in = self.action_grammar.state.clone()
-            self.mtp_grammar_out = self.action_grammar.state.clone()
-        # A prefill cannot draft until the caller selects the actual reply token.
-        # Keep a private copy: CUDA prefill graphs borrow/reuse their hidden output.
-        self._prefill_hidden = torch.empty_like(self.mtp_hidden_in)
+        # T=1 buffers for the non-speculative decode path.
+        self.tok1          = torch.zeros(1, 1, dtype=torch.long, device=DEVICE)
+        self.cos1          = torch.zeros(1, ROT_DIMS, dtype=DTYPE, device=DEVICE)
+        self.sin1          = torch.zeros(1, ROT_DIMS, dtype=DTYPE, device=DEVICE)
+        if self.mtp_enabled:
+            self.mtp_cos       = torch.zeros(1, ROT_DIMS, dtype=DTYPE, device=DEVICE)
+            self.mtp_sin       = torch.zeros(1, ROT_DIMS, dtype=DTYPE, device=DEVICE)
+            self.mtp_hidden_in = torch.zeros(1, 1, HIDDEN, dtype=DTYPE, device=DEVICE)
+            self.mtp_tok_in    = torch.zeros(1, 1, dtype=torch.long, device=DEVICE)
+            # Proposal phases are speculative and never commit the target's phase.
+            self.mtp_phase_in = torch.zeros((), dtype=torch.bool, device=DEVICE)
+            self.mtp_phase_out = torch.zeros((), dtype=torch.bool, device=DEVICE)
+            if self.mtp_action_grammar:
+                self.mtp_grammar_in = self.action_grammar.state.clone()
+                self.mtp_grammar_out = self.action_grammar.state.clone()
+            # A prefill cannot draft until the caller selects the actual reply token.
+            # Keep a private copy: CUDA prefill graphs borrow/reuse their hidden output.
+            self._prefill_hidden = torch.empty_like(self.mtp_hidden_in)
         self._mtp_prefill_pending = False
         self._mtp_prefill_pos = 0
         self._mtp_prefill_rope_pos = 0
@@ -1931,7 +2030,8 @@ class GraphExecutor:
         # the shortlist columns are ever written after this; the rest stay _Q_NEG for
         # the process's life, which is what makes q(x)=0 off the shortlist free.
         self.q_dense = (torch.full((3, VOCAB), _Q_NEG, dtype=torch.float32, device=DEVICE)
-                        if w.draft_ids is not None and not PHASE_ADAPTIVE_DRAFT else None)
+                        if self.mtp_enabled and w.draft_ids is not None
+                        and not PHASE_ADAPTIVE_DRAFT else None)
         if run_setup_graph:
             if self._tp2_coord is not None:
                 self._tp2_coord.dispatch_setup_graph()
@@ -2094,6 +2194,8 @@ class GraphExecutor:
     def evict_mtp_span(self, offset: int, mtp_count: int, rope_count: int,
                        _sync_tp2: bool = True) -> bool:
         """Remove one MTP span and spin the surviving suffix back in place."""
+        if getattr(self, "mtp_kc", None) is None:
+            return False   # no draft cache exists on the MTP-off path
         seq = getattr(self, "_mtp_seq_cpu", None)
         if seq is None:
             seq = self.mtp_seq.item()
@@ -2235,7 +2337,14 @@ class GraphExecutor:
 
 
     def setup_graph(self):
-        """Warmup 3x on zeroed state then capture T=4 speculative decode CUDA graphs."""
+        """Warmup 3x on zeroed state then capture the decode CUDA graphs.
+
+        With MTP on this captures the T=4 speculative step; with MTP off it
+        captures the single-token step instead (setup_graph_t1).
+        """
+        if not self.mtp_enabled:
+            self.setup_graph_t1()
+            return
         T   = 4
         pos = 0
         w   = self.w
@@ -2297,6 +2406,82 @@ class GraphExecutor:
         from sash.kernels.decode_preamble_graph import install
         install(self)
 
+    def setup_graph_t1(self):
+        """Capture the non-speculative single-token decode graph.
+
+        One target-model forward per step and one sampled token per step: no
+        draft head, no draft KV cache, no accept/reject.  The graph holds the
+        trunk forward, the grammar mask, the temperature/top-p scaling and the
+        sampler, so a whole step is a single replay.
+        """
+        w = self.w
+        if getattr(self, "tp_ctx", None) is not None:
+            raise NotImplementedError(
+                "MTP_ENABLED=0 (single-token decode) is not implemented for TP_SIZE=2")
+        from sash.kernels.phase_temperature import scale_target
+
+        self.t1_hidden  = torch.zeros(1, 1, HIDDEN, dtype=DTYPE, device=DEVICE)
+        self.t1_logits  = torch.zeros(1, 1, VOCAB, dtype=DTYPE, device=DEVICE)
+        self.t1_sampled = torch.zeros(1, dtype=torch.int32, device=DEVICE)
+        dn_vals = list(self.dn.values())
+        self._rec_in_list = [d[1] for d in dn_vals]
+        self._conv_list   = [d[0] for d in dn_vals]
+        # No speculative rollback snapshots exist on this path.
+        self._rec_srcs = None
+        self._conv_srcs = None
+
+        def _step():
+            x = _embed(w, self.tok1)
+            hidden = decode_trunk_forward_t1(x, w, self, self.cos1, self.sin1)
+            self.kv_seq += 1
+            self.t1_hidden.copy_(hidden)
+            logits = _target_head(hidden, self)
+            self.t1_logits.copy_(logits)
+            target_logits = self.t1_logits[0, :1].float()
+            if hasattr(self, "mask_action_only_logits"):
+                target_logits = self.mask_action_only_logits(target_logits)
+            grammar_states = None
+            if self.action_grammar is not None:
+                target_logits, grammar_states = self.action_grammar.constrain_one(
+                    target_logits, self.tok1)
+            p, phases = scale_target(
+                target_logits, self.tok1, self.temperature_phase,
+                self.reasoning_temperature, self.action_temperature,
+                self.reasoning_top_p, getattr(self, "action_top_p", 1.0),
+                preserve_zero_mass=self.action_grammar is not None,
+                action_token_ids=(
+                    getattr(self.action_grammar, "non_thought_ids", None)
+                    if self.action_grammar is not None else None
+                ),
+            )
+            if hasattr(self, "mask_action_only_logits"):
+                p = self.mask_action_only_logits(p)
+            sampled = sample_t1(p, self.spec_seed, self.spec_counter)
+            self.t1_sampled.copy_(sampled)
+            commit_verified_phase_one(self.temperature_phase, phases)
+            if self.action_grammar is not None:
+                self.action_grammar.commit_one(grammar_states)
+
+        # Warm up outside the capture, so the Triton specializations and the
+        # top-p workspace are allocated from the regular pool and not from the
+        # graph's private one.
+        for _ in range(3):
+            self.cos1.copy_(self.rope_cos[0:1])
+            self.sin1.copy_(self.rope_sin[0:1])
+            _step()
+        torch.cuda.synchronize()
+        self.reset(_sync_tp2=False)
+        self.temperature_phase.zero_()
+        self._phase_cpu = False
+        if self.action_grammar is not None:
+            self.action_grammar.reset()
+        g = torch.cuda.CUDAGraph()
+        self.capturing = True
+        with torch.cuda.graph(g):
+            _step()
+        self.capturing = False
+        self.t1_graph = g
+
     def _restore_slot(self, i: int, rec_srcs=None) -> None:
         """Roll the GDN conv and recurrent state back to the snapshot after slot i+1.
 
@@ -2308,6 +2493,8 @@ class GraphExecutor:
         `zeros_like(conv)`.
         """
         srcs = self._rec_srcs if rec_srcs is None else rec_srcs
+        if srcs is None:
+            return          # T=1 path: no speculative rollback snapshots exist
         torch._foreach_copy_(self._rec_in_list, srcs[i])
         torch._foreach_copy_(self._conv_list,   self._conv_srcs[i])
 
@@ -2336,13 +2523,15 @@ class GraphExecutor:
         The returned checkpoint can be restored repeatedly until another
         snapshot, prefill, or reset. No sampling RNG state is saved.
         """
-        if (not self._mtp_prefill_pending
+        if self.mtp_enabled and (
+                not self._mtp_prefill_pending
                 or req.pos != self._mtp_prefill_pos
                 or req.rope_pos != self._mtp_prefill_rope_pos):
             raise RuntimeError("Decode checkpoint requires a fresh prefill boundary")
-        live = [self.kv_seq, self.mtp_seq,
-                *self._conv_list, *self._rec_in_list,
-                self.mtp_kc[:, -2:], self.mtp_vc[:, -2:]]
+        live = [self.kv_seq,
+                *self._conv_list, *self._rec_in_list]
+        if self.mtp_enabled:
+            live += [self.mtp_seq, self.mtp_kc[:, -2:], self.mtp_vc[:, -2:]]
         buffers = getattr(self, "_decode_start_buffers", None)
         if buffers is None:
             buffers = [torch.empty_like(tensor) for tensor in live]
@@ -2375,9 +2564,10 @@ class GraphExecutor:
         """
         if checkpoint is not getattr(self, "_decode_start_checkpoint", None):
             raise RuntimeError("Decode checkpoint is stale or belongs to another executor")
-        live = [self.kv_seq, self.mtp_seq,
-                *self._conv_list, *self._rec_in_list,
-                self.mtp_kc[:, -2:], self.mtp_vc[:, -2:]]
+        live = [self.kv_seq,
+                *self._conv_list, *self._rec_in_list]
+        if self.mtp_enabled:
+            live += [self.mtp_seq, self.mtp_kc[:, -2:], self.mtp_vc[:, -2:]]
         torch._foreach_copy_(live, checkpoint["buffers"])
         req.pos = checkpoint["pos"]
         req.rope_pos = checkpoint["rope_pos"]
@@ -2586,6 +2776,11 @@ class GraphExecutor:
                 if self._step_kv_rows >= 2:
                     self.truncate_step(req, 1)
 
+                if not self.mtp_enabled:
+                    # Single-token path: there is no draft head, so there is no
+                    # speculative rollback left to exercise.
+                    return
+
                 # Reasoning phase + forced acc < 3 rollback + <|thought_end|> transition
                 _warm_pf(0, min(128, self.max_len - 64), skip_lm=False)
                 self.temperature_phase.zero_()
@@ -2782,6 +2977,42 @@ class GraphExecutor:
         self._prev_mtp_logits = self.spec_q0
         return emitted, accept_count, self.draft_id
 
+    def _decode_stats(self, step_count: int, drafted: int, accepted: int):
+        """(accept_rate, n_steps) for the decode loops.
+
+        With MTP on, n_steps counts the draft proposals the steps verified.
+        With MTP off there are no proposals, so it counts decode steps and
+        the accept rate is 0 by construction.
+        """
+        if self.mtp_enabled:
+            return (accepted / drafted if drafted else 0.0), drafted
+        return 0.0, step_count
+
+    def decode_step_t1(self, req, confirm_id):
+        """Non-speculative decode: one target-model token per step.
+
+        Mirrors decode_step_spec4's contract -- (emitted, accept_count,
+        next_draft) -- so the decode loops above it need no second
+        implementation.  There is no draft, so accept_count is 0 and the
+        emitted list holds the single sampled token.
+        """
+        c, rope_s = self._rope_at(req.rope_pos, 1)
+        self.cos1.copy_(c)
+        self.sin1.copy_(rope_s)
+        self.tok1.copy_(confirm_id)
+        self.t1_graph.replay()
+        tok = self.t1_sampled.reshape(1, 1)
+        tid = int(tok.reshape(()).item())
+        self._emitted_token_ids = [tid]
+        self._advance_phase_cpu(tid)
+        self._last_step_accept_count = 0
+        self._last_step_drafts = 0
+        self._last_draft_token_ids = []
+        self._step_kv_rows = 1
+        req.pos += 1
+        req.rope_pos += 1
+        return [tok], 0, None
+
     def turn_tail_ids(self, tail: int | None, already_closed: bool) -> torch.Tensor:
         """Ids the next prefill must write to finish the previous assistant turn.
 
@@ -2842,10 +3073,11 @@ class GraphExecutor:
             )
         try:
             hidden, logits = _prefill(input_ids, self, req, pixel_values, grid_thw)
-            self._prefill_hidden.copy_(hidden)
-            self._mtp_prefill_pos = req.pos
-            self._mtp_prefill_rope_pos = req.rope_pos
-            self._mtp_prefill_pending = True
+            if self.mtp_enabled:
+                self._prefill_hidden.copy_(hidden)
+                self._mtp_prefill_pos = req.pos
+                self._mtp_prefill_rope_pos = req.rope_pos
+                self._mtp_prefill_pending = True
         except BaseException:
             if coord is not None:
                 try:
@@ -2904,7 +3136,8 @@ class GraphExecutor:
             self._phase_cpu = False
             if self.action_grammar is not None:
                 self.action_grammar.reset()
-            draft = self._ensure_mtp_prefill(req, tok_id, draft)
+            if self.mtp_enabled:
+                draft = self._ensure_mtp_prefill(req, tok_id, draft)
             self._advance_phase_cpu(first_tok_int)
         generated = [first_tok_int]
         from sash.diagnostics.mtp_phase_metrics import PhaseMetrics
@@ -2931,12 +3164,16 @@ class GraphExecutor:
 
         while len(generated) < max_new_tokens and not _done(generated[-1]):
             phase_timer.begin_step(phase_metrics.section)
-            emitted, n_acc, next_draft = self.decode_step_spec4(req, confirm, draft)
+            if self.mtp_enabled:
+                emitted, n_acc, next_draft = self.decode_step_spec4(req, confirm, draft)
+            else:
+                emitted, n_acc, next_draft = self.decode_step_t1(req, confirm)
             phase_timer.finish_step(
                 self._emitted_token_ids, max_new_tokens - len(generated),
                 self._last_step_drafts, n_acc,
             )
-            phase_metrics.record_step(self._last_draft_token_ids, n_acc)
+            if self.mtp_enabled:
+                phase_metrics.record_step(self._last_draft_token_ids, n_acc)
             step_count += 1
             drafted  += getattr(self, "_last_step_drafts", 3)
             accepted += n_acc
@@ -2955,7 +3192,8 @@ class GraphExecutor:
                         self.tail_unbacked = False
                     self.last_finish_reason = "stop" if _done(generated[-1]) else "length"
                     _store(step_count)
-                    return generated[:max_new_tokens], accepted / drafted, drafted
+                    accept_rate, n_steps = self._decode_stats(step_count, drafted, accepted)
+                    return generated[:max_new_tokens], accept_rate, n_steps
             confirm = emitted[-1]
             draft   = next_draft
 
@@ -2963,7 +3201,8 @@ class GraphExecutor:
             "stop" if _done(generated[-1]) else ("length" if len(generated) >= max_new_tokens else "stop")
         )
         _store(step_count)
-        return generated[:max_new_tokens], accepted / drafted if drafted else 0.0, drafted
+        accept_rate, n_steps = self._decode_stats(step_count, drafted, accepted)
+        return generated[:max_new_tokens], accept_rate, n_steps
 
     def run_streaming(self, req, tok_id, init_draft, max_new_tokens=20):
         """Speculative decode loop. Yields token ids one at a time for SSE streaming.
@@ -2978,7 +3217,8 @@ class GraphExecutor:
             self._phase_cpu = False
             if self.action_grammar is not None:
                 self.action_grammar.reset()
-            draft = self._ensure_mtp_prefill(req, tok_id, draft)
+            if self.mtp_enabled:
+                draft = self._ensure_mtp_prefill(req, tok_id, draft)
             self._advance_phase_cpu(last_id)
         n_generated = 1   # tok_id already emitted by caller before iterating
         confirm     = tok_id
@@ -2993,13 +3233,16 @@ class GraphExecutor:
             n_steps = max(sc, 1)
             self._stream_accept_rate  = accepted / drafted if drafted else 0.0
             self._stream_slot_accepts = [s / n_steps for s in slot_accepts]
-            self._stream_n_steps      = drafted
+            self._stream_n_steps      = drafted if self.mtp_enabled else sc
             self._stream_n_generated  = n_generated
             self._last_decode_steps   = sc
             self._last_emitted_tokens = max(n_generated - 1, 0)
 
         while n_generated < max_new_tokens and not _done(last_id):
-            emitted, n_acc, next_draft = self.decode_step_spec4(req, confirm, draft)
+            if self.mtp_enabled:
+                emitted, n_acc, next_draft = self.decode_step_spec4(req, confirm, draft)
+            else:
+                emitted, n_acc, next_draft = self.decode_step_t1(req, confirm)
             step_count += 1
             drafted  += getattr(self, "_last_step_drafts", 3)
             accepted += n_acc

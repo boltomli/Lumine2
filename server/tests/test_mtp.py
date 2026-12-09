@@ -79,7 +79,8 @@ class TruncateStepTests(unittest.TestCase):
     def test_3hop_clamped_to_2hop_restores_exact_2hop_gdn_state_and_length_reason(self):
         tree = ast.parse(INFER_PATH.read_text(encoding="utf-8"))
         cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "GraphExecutor")
-        cls.body = [n for n in cls.body if getattr(n, "name", None) in ("_restore_slot", "truncate_step", "run")]
+        cls.body = [n for n in cls.body
+                    if getattr(n, "name", None) in ("_restore_slot", "truncate_step", "run", "_decode_stats")]
         ns = {
             "torch": torch,
             "MTP_ROLLBACK": True,
@@ -90,6 +91,7 @@ class TruncateStepTests(unittest.TestCase):
         Ex = ns["GraphExecutor"]
 
         ex = Ex()
+        ex.mtp_enabled = True
         _ev = SimpleNamespace(record=lambda: None, elapsed_time=lambda other: 0.1)
         ex._phase_timing_pool = {"start": _ev, "end": _ev, "steps": [(_ev, _ev)] * 16}
         ex.spec_seed = torch.tensor(0)

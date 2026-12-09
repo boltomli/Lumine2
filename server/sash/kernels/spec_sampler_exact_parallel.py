@@ -126,3 +126,47 @@ def spec_sample_t4(p_f, q_f, draft_ids, log_rand_accept, seed, counter=None):
     if counter is not None:
         counter.add_(1)
     return a,o
+
+@triton.jit
+def _candidates_t1(P, S, I, SEED, COUNTER,
+                   V: tl.constexpr, N: tl.constexpr, B: tl.constexpr,
+                   DYNAMIC_SEED: tl.constexpr, HAS_COUNTER: tl.constexpr):
+    """Gumbel-max over one target distribution (no draft, no accept/reject)."""
+    slot, block = tl.program_id(0), tl.program_id(1)
+    ix = block * B + tl.arange(0, B)
+    ok = ix < V
+    p = tl.load(P + slot * V + ix, ok, other=float('-inf')).to(tl.float32)
+    uniform = slot_uniform(SEED, COUNTER, slot, ix, V, DYNAMIC_SEED, HAS_COUNTER)
+    g = -tl.log(-tl.log(uniform))
+    score = tl.where(ok, p + g, float('-inf'))
+    best, at = tl.max(score, 0, return_indices=True)
+    tl.store(S + slot * N + block, best)
+    tl.store(I + slot * N + block, block * B + at)
+
+
+def sample_t1(p_f, seed, counter=None):
+    """Draw one token from a single target row.
+
+    This is the non-speculative counterpart of spec_sample_t4: the speculative
+    slots 0..2 sample the residual distribution max(0, p - q), while slot 3
+    samples p itself.  With no draft there is nothing to verify, so the plain
+    target distribution is the correct one to draw from.
+
+    p_f: [1, VOCAB] float32 (already temperature-scaled, top-p filtered and
+    grammar masked).
+    """
+    v, b = p_f.shape[1], 4096
+    n = triton.cdiv(v, b)
+    o = torch.empty(1, device=p_f.device, dtype=torch.int32)
+    scores = torch.empty((1, n), device=p_f.device, dtype=torch.float32)
+    ids = torch.empty((1, n), device=p_f.device, dtype=torch.int32)
+    _candidates_t1[(1, n)](
+        p_f, scores, ids, seed, counter,
+        V=v, N=n, B=b,
+        DYNAMIC_SEED=isinstance(seed, torch.Tensor), HAS_COUNTER=counter is not None,
+        num_warps=4,
+    )
+    _reduce[(1,)](scores, ids, o, N=n, BN=triton.next_power_of_2(n), num_warps=4)
+    if counter is not None:
+        counter.add_(1)
+    return o

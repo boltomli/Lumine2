@@ -20,6 +20,8 @@ All of it lives under `server/` and is independent of the game client. 中文摘
 | Settings, forced-off companions and startup guards | `sash/config.py` | `tests/test_config.py` (12) |
 | `--int4-smoke` in the installer check | `sash/check_install.py` | — |
 | VRAM + latency measurement on the real shapes | `tests/bench_int4_memory.py` | — |
+| Single-token decode path (`MTP_ENABLED=0`): one-token GDN kernels, one-token sampler, one-token grammar scan | `sash/kernels/gdn_t1.py`, `sash/engine.py` | `tests/test_mtp_off.py` (16) |
+| Dropping the draft head from an existing int4 artifact | `tools/drop_mtp_from_int4.py` | — |
 
 Everything above runs on a plain CUDA GPU; the tests build their own two-layer int4
 artifact and the benchmark allocates the published shapes, so no 19 GB download is
@@ -57,8 +59,9 @@ cd server
 python -m sash.quant_int4 plan --model-path /models/Lumine2 --ctx 2048 --vram-mib 6141
 
 # 2. Build the int4 artifact (streamed; ~50 s on a laptop, 5.24 GiB out).
-#    Do NOT pass --drop-mtp: dropping the draft head needs the MTP-off decode loop,
-#    which does not exist yet (MTP_ENABLED=0 raises). Shrink MTP_KV_LEN instead.
+#    Pass --drop-mtp to leave the 130 MiB draft head out; serve that artifact with
+#    MTP_ENABLED=0.  Already have an int4 artifact?  tools/drop_mtp_from_int4.py
+#    drops the head from it without re-quantizing.
 python -m sash.quant_int4 convert /models/Lumine2 /models/Lumine2-int4
 
 # 3. Kernel + host-resident embedding check on this GPU.
@@ -141,7 +144,8 @@ Declared in `docs/CONFIGURATION.md`:
 |---|---|---|
 | `WEIGHT_QUANT` | `fp8` | `int4` serves the converted artifact instead of building FP8 weights at load |
 | `EMBED_HOST_DTYPE` | `auto` | precision of the host-resident `embed_tokens` when `PINNED_EMBED_OFFLOAD=1`: `auto` (int4 under `WEIGHT_QUANT=int4`, else BF16), `bf16`, `int4` |
-| `MTP_ENABLED` | `1` | **not wired yet**: `0` raises at startup. Shrink `MTP_KV_LEN` instead (16 384 entries ≈ 470 MiB) |
+| `MTP_ENABLED` | `1` | `0` selects the single-token decode path: no draft head, no draft cache, one target token per step. Required for a `--drop-mtp` artifact |
+| `PREFILL_CHUNK` | `2048` | prompt tokens per prefill chunk, and so the ceiling on the prefill's transient VRAM. Lower it on a nearly full card |
 | `LM_HEAD_HOST_OFFLOAD` | `0` | **not wired yet**: needs the grammar shortlist, which the int4 path cannot express |
 
 `WEIGHT_QUANT=int4` forces three settings off, because they project through FP8
@@ -182,6 +186,14 @@ ask for them explicitly):
 * Skipped on purpose: the fused FP8 decode trunk (`is_fused_fp8_decode_enabled`) and
   the FP8-optimised ViT block kernel both assume FP8 activations, so int4 always takes
   the BF16 eager path.
+* `MTP_ENABLED=0` swaps the speculative step for a single-token one. `setup_graph_t1`
+  captures a graph that runs the trunk once, masks the grammar, applies the
+  temperature/top-p scaling and samples one token; there is no draft head, no draft
+  KV cache and no speculative graph. `gdn_t1.py` holds the one-token GDN recurrence,
+  conv1d and gated RMSNorm, with the same state layout as the T=4 kernels, so the
+  snapshots, evictions and rollbacks are shared. `sample_t1` draws from the target
+  distribution with the same Gumbel-max sampler the speculative bonus slot uses, and
+  the grammar gets a one-token scan and commit.
 
 `tests/test_int4_engine.py` builds a two-layer checkpoint with the real tensor names,
 converts it, and then asserts in a subprocess (the module resolves MODEL_PATH at import)
@@ -191,12 +203,14 @@ bit-exact against a dequantized reference, and that one GEMM through
 
 ### Not done
 
-* `MTP_ENABLED=0`: a non-speculative T=1 decode loop does not exist, so the artifact
-  must keep the draft head (do not convert with `--drop-mtp`). Use `MTP_KV_LEN=2048`
-  to bound its cache instead (470 MiB → 59 MiB).
+* `MTP_ENABLED=0` and `TP_SIZE=2` together: the single-token decode path is not
+  wired for tensor parallelism, so `TP_SIZE=2` with `MTP_ENABLED=0` raises.
 * `LM_HEAD_HOST_OFFLOAD`: with the sparse head unavailable it would move 140 MiB of
   weights per token. The head stays on the device (546 MiB).
 * `TP_SIZE=2`: int4 sharding is not implemented (guarded at import).
+* `MTP_ENABLED=0` on the FP8 weights: the FP8 loader's three branches (on/off, with and
+  without a draft head) are covered by a synthetic checkpoint in a subprocess, but the FP8
+  weights are ~9.9 GiB and do not fit a 6 GB card, so there is no whole-server FP8 run.
 * Numeric A/B against the FP8 path on real frames — needs the 19.3 GB checkpoint; the
   artifact's sampled relative L2 per matrix is ≈0.09, and the published Apple 4-bit
   runs produce valid six-slice actions, so the quality bound is empirical.

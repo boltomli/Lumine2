@@ -110,6 +110,12 @@ Checkpoint location, KV cache capacity and the context length used during fine-t
   </thead>
   <tbody>
     <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">PREFILL_<wbr>CHUNK</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">2048</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Maximum number of prompt tokens processed per prefill chunk. This is the ceiling on the prefill&#x27;s transient activation memory: a 1800-token prompt prefilled in one chunk needs several hundred MiB of scratch, which a nearly full card cannot hold and spills to host memory (measured: 60 s of prefill instead of 3 s at 1280x720 on a 6 GB card). Lower it to trade a little throughput for VRAM headroom; 0 disables chunking. <em>(advanced)</em></td>
+    </tr>
+    <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">TRAIN_<wbr>LEN</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">131072</code></td>
@@ -605,7 +611,7 @@ KV cache precision, attention backends and architecture-specific kernel switches
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">MTP_<wbr>ENABLED</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">1</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Speculative-decoding (MTP) head. Turn off to save the 0.46 GB draft head and its cache on a memory-bound card; the target model still decodes one token per step. <em>(advanced)</em></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Speculative-decoding (MTP) head. Turn off to serve an artifact converted with --drop-mtp, or to save the draft head and its cache on a memory-bound card: the draft head is 130 MiB in the int4 artifact and its cache is 4 MiB at MTP_<wbr>KV_<wbr>LEN=1024. With MTP off the target model decodes one token per step instead of verifying up to four speculative ones, so a reply takes more steps but the card keeps more VRAM headroom. <em>(advanced)</em></td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">LM_<wbr>HEAD_<wbr>HOST_<wbr>OFFLOAD</code></td>

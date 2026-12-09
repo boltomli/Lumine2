@@ -110,6 +110,12 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
   </thead>
   <tbody>
     <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">PREFILL_<wbr>CHUNK</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">2048</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">单次预填分块处理的最大 prompt token 数。它决定了预填阶段临时激活显存的上限：1800 token 的 prompt 一次性预填需要数百 MiB 暂存空间，显存接近满载的显卡放不下时会溢出到内存（实测在 6 GB 显卡上 1280x720 预填耗时 60 s 而非 3 s）。调小可以牺牲一点吞吐换取显存余量；设为 0 表示不分块。 <em>（高级）</em></td>
+    </tr>
+    <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">TRAIN_<wbr>LEN</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">131072</code></td>
@@ -605,7 +611,7 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">MTP_<wbr>ENABLED</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">1</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">推测解码（MTP）头。在显存受限的显卡上关闭可省去 0.46 GB 的草稿头及其缓存；目标模型仍按每步一个 token 解码。 <em>（高级）</em></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">推测解码（MTP）头。关闭后可以加载用 --drop-mtp 转换的产物，或在显存受限的显卡上省下草稿头及其缓存：int4 产物里草稿头占 130 MiB，MTP_<wbr>KV_<wbr>LEN=1024 时缓存占 4 MiB。关闭后目标模型每步只解出一个 token，不再验证最多四个投机 token，因此回复的步数变多，但显卡能留出更多显存余量。 <em>（高级）</em></td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">LM_<wbr>HEAD_<wbr>HOST_<wbr>OFFLOAD</code></td>

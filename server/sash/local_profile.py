@@ -28,8 +28,9 @@ DEMAND_MIB = {
     "minimal": 4700,
 }
 # Room a profile needs on top of its demand before it is chosen: the allocator and the
-# next prefill's transients grow with the prompt, and WDDM falls back to shared memory
-# (25x slower prefill) instead of failing when that room runs out.
+# next prefill's transients grow with the prompt, and the driver falls back to shared
+# memory instead of failing when that room runs out - a prefill that takes 3 s then
+# takes 40-60 s (measured; see docs/INT4_LOW_VRAM.zh-CN.md section 4.3).
 MARGIN_MIB = 224
 
 # int4 weights with embed_tokens pinned in host RAM: trunk 3711 + vision 404 + head 546.

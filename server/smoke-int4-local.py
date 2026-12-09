@@ -13,8 +13,12 @@ The bundled `screenshots/room.png` is PNG while the server decodes JPEG, so fram
 re-encoded at the requested size and quality 95 (what the client sends).
 
 Profile notes (RTX 4050 Laptop, 6141 MiB, desktop using ~1 GiB): 640x360 frames fit and
-answer in 0.7-2.2 s; 1280x720 runs out of the ~230 MiB of headroom left after the weights
-and falls back to shared memory, which costs 25-45 s per turn. Use 720p only on >=8 GB.
+answer in 0.7-2.2 s; 1280x720 needs more headroom than this card has left after the
+weights, and without it the prefill falls back to host memory, which costs about a
+minute per turn at 1280x720.
+MTP_ENABLED=0 frees the draft head, its cache and the speculative graphs' private pool
+(measured on this card: 5729 -> 5087 MiB resident, 5913 -> 5623 MiB peak), which is
+enough for 720p here: the same frame then prefills in about 3.7 s instead of 60 s.
 """
 from __future__ import annotations
 

@@ -283,3 +283,13 @@ def commit_verified_phase(state, phases, accepts):
         return
     count = accepts.to(torch.int64).cumprod(0).sum().reshape(1)
     state.copy_(phases.gather(0, count).reshape_as(state))
+
+
+def commit_verified_phase_one(state, phases):
+    """Commit the phase after the single confirmed token (the T=1 decode path).
+
+    The T=1 path confirms exactly one token per step and never drafts, so the
+    committed prefix is that token and its phase is phases[0].  The token
+    sampled from it becomes the next step's confirm and is processed there.
+    """
+    state.copy_(phases.reshape_as(state))
