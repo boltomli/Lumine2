@@ -578,6 +578,18 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">在 GatedDeltaNet（GDN）预填充阶段启用按 value 分组的预处理。 <em>（高级）</em></td>
     </tr>
     <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">VIT_<wbr>GRAPH_<wbr>MAX_<wbr>SHAPES</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">2</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">视觉塔的 CUDA 图缓存槽位（每种像素网格一个槽位）。设为 0 时视觉塔走 eager 路径：在小显存卡上可省约 430 MiB 图内存，代价是每帧多几毫秒。 <em>（高级）</em></td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">TRIM_<wbr>MEMORY_<wbr>AFTER_<wbr>WARMUP</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">1</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">在 CUDA 图就绪后，把 warmup 阶段被缓存的临时显存还给驱动。warmup 会分配并释放数百 MiB 的临时张量，缓存分配器会把它们留在显存里，导致权重放得下的卡仍然显存不足（实测在 8 GB 卡上释放了 684 MiB）。CUDA 图使用自己的私有内存池，不受影响。 <em>（高级）</em></td>
+    </tr>
+    <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">PINNED_<wbr>EMBED_<wbr>OFFLOAD</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>

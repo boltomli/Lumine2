@@ -238,6 +238,24 @@ def init_engine() -> None:
         atexit.register(_executor._tp2_coord.shutdown)
     print("Model ready.", flush=True)
     _warmup_and_arm_executor()
+    _trim_cached_allocations()
+
+
+def _trim_cached_allocations() -> None:
+    """Give the warmup's scratch memory back to the driver.
+
+    Warmup allocates and frees hundreds of megabytes of temporaries, and the caching
+    allocator keeps them reserved, so a card that fits the weights can still run out
+    of VRAM. One empty_cache() after the graphs are armed releases them again
+    (measured: 684 MiB on an 8 GB card). The graphs keep their own private pools, so
+    replay is unaffected.
+    """
+    if not config.get_bool("TRIM_MEMORY_AFTER_WARMUP"):
+        return
+    before = torch.cuda.memory_reserved()
+    torch.cuda.empty_cache()
+    freed = (before - torch.cuda.memory_reserved()) / (1 << 20)
+    print(f"[Warmup] released {freed:.0f} MiB of cached allocations to the driver", flush=True)
 
 
 # ── session state ─────────────────────────────────────────────────────────────
@@ -1279,7 +1297,8 @@ def _decode_with_format_guard(first_tok, draft, max_tokens, action_only=False):
                 _emit({"event": "action_format_retry", "retry": retries,
                        "action_retry": action_retries, "reason": action_error,
                        "retained_thought_tokens": len(retained),
-                       "n_generated": len(suffix)})
+                       "n_generated": len(suffix),
+                       "reply_head": reply[:400], "reply_tail": reply[-200:]})
                 first_tok = _sample_first_token(None, action_only=True)
             draft = None
     finally:

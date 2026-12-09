@@ -193,6 +193,19 @@ SETTINGS: tuple[Setting, ...] = (
     _s("GDN_PREFILL_GVA", "bool", "1", HARDWARE,
        "Grouped-value GDN prefill preprocessing.",
        "在 GatedDeltaNet（GDN）预填充阶段启用按 value 分组的预处理。", advanced=True),
+    _s("VIT_GRAPH_MAX_SHAPES", "int", "2", HARDWARE,
+       "CUDA-graph cache slots for the vision tower (one slot per pixel grid). 0 keeps the "
+       "ViT eager: it saves ~430 MiB of graph memory on small cards and costs a few ms per frame.",
+       "视觉塔的 CUDA 图缓存槽位（每种像素网格一个槽位）。设为 0 时视觉塔走 eager 路径："
+       "在小显存卡上可省约 430 MiB 图内存，代价是每帧多几毫秒。", advanced=True),
+    _s("TRIM_MEMORY_AFTER_WARMUP", "bool", "1", HARDWARE,
+       "Release the warmup's cached allocations back to the driver once the CUDA graphs are "
+       "armed. Warmup allocates and frees hundreds of megabytes of temporaries that the caching "
+       "allocator keeps reserved, so a card that fits the weights can still run out of VRAM "
+       "(measured: 684 MiB freed on an 8 GB card). The graphs keep their own private pools.",
+       "在 CUDA 图就绪后，把 warmup 阶段被缓存的临时显存还给驱动。warmup 会分配并释放数百 MiB 的临时张量，"
+       "缓存分配器会把它们留在显存里，导致权重放得下的卡仍然显存不足（实测在 8 GB 卡上释放了 684 MiB）。"
+       "CUDA 图使用自己的私有内存池，不受影响。", advanced=True),
     _s("PINNED_EMBED_OFFLOAD", "bool", "0", HARDWARE,
        "Keep embed_tokens in zero-copy pinned host RAM (via cudaHostGetDevicePointer) to save ~2 GB VRAM; CUDA-graph compatible.",
        "将 embed_tokens 驻留在零拷贝锁页主机内存中（通过 cudaHostGetDevicePointer），可节省约 2 GB 显存且兼容 CUDA Graph。",

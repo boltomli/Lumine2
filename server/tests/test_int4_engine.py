@@ -195,6 +195,12 @@ class Int4EngineLoaderTests(unittest.TestCase):
 
     def _run(self, **extra_env) -> dict:
         env = dict(os.environ)
+        # Other test modules import sash.server, whose import-time apply_defaults()
+        # writes the default value of every setting into this process' environ.  The
+        # int4 path refuses an explicitly enabled grammar sparse head, so drop the
+        # three settings it forces off and let the child derive them itself.
+        for name in ("GRAMMAR_SPARSE_HEAD", "PHASE_ADAPTIVE_DRAFT", "MTP_ACTION_GRAMMAR"):
+            env.pop(name, None)
         env.update({"MODEL_PATH": str(self.dst), "INT4_MODEL": str(self.dst),
                     "WEIGHT_QUANT": "int4", "PINNED_EMBED_OFFLOAD": "1",
                     "EMBED_HOST_DTYPE": "int4", "MAX_LEN": "512", "MTP_KV_LEN": "256",
@@ -214,7 +220,7 @@ class Int4EngineLoaderTests(unittest.TestCase):
         self.assertEqual(out["shapes"]["gdn.gateup"], [2 * INTER, HIDDEN])
         self.assertEqual(out["shapes"]["gdn.down"], [HIDDEN, INTER])
         self.assertEqual(out["shapes"]["gdn.in"], [QFUSED + DN_VAL_HEADS * DN_DIM + 2 + 2, HIDDEN])
-        self.assertEqual(out["in_split"], [QFUSED, DN_VAL_HEADS * DN_DIM, DN_VAL_HEADS, DN_VAL_HEADS])
+        self.assertEqual(out["in_split"], [QFUSED, DN_VAL_HEADS * DN_DIM, DN_VAL_HEADS])
         self.assertEqual(out["shapes"]["lm_head"], [VOCAB, HIDDEN])
         self.assertEqual(out["shapes"]["mtp.fc"], [HIDDEN, 2 * HIDDEN])
         self.assertFalse(out["draft_ids_present"])   # shortlist is built for the real vocab

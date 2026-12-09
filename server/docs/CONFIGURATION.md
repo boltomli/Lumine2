@@ -578,6 +578,18 @@ KV cache precision, attention backends and architecture-specific kernel switches
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Grouped-value GDN prefill preprocessing. <em>(advanced)</em></td>
     </tr>
     <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">VIT_<wbr>GRAPH_<wbr>MAX_<wbr>SHAPES</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">2</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">CUDA-graph cache slots for the vision tower (one slot per pixel grid). 0 keeps the ViT eager: it saves ~430 MiB of graph memory on small cards and costs a few ms per frame. <em>(advanced)</em></td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">TRIM_<wbr>MEMORY_<wbr>AFTER_<wbr>WARMUP</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">1</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Release the warmup&#x27;s cached allocations back to the driver once the CUDA graphs are armed. Warmup allocates and frees hundreds of megabytes of temporaries that the caching allocator keeps reserved, so a card that fits the weights can still run out of VRAM (measured: 684 MiB freed on an 8 GB card). The graphs keep their own private pools. <em>(advanced)</em></td>
+    </tr>
+    <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">PINNED_<wbr>EMBED_<wbr>OFFLOAD</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>

@@ -84,6 +84,7 @@ class QuantizationTests(unittest.TestCase):
         self.assertFalse(q4.quantizable("model.language_model.layers.0.mlp.up_proj.bias", (8192,)))
         self.assertFalse(q4.quantizable("model.language_model.layers.0.linear_attn.conv1d.weight", (8192, 1, 4)))
         self.assertFalse(q4.quantizable("x.weight", (8, 100)))  # 100 % 64 != 0
+        self.assertFalse(q4.quantizable("model.visual.pos_embed.weight", (2304, 1152)))
 
 
 class ConvertTests(unittest.TestCase):

@@ -210,6 +210,7 @@ class MtpPrefillTests(unittest.TestCase):
 
         ns = {
             "DTYPE": torch.float32,
+            "INT4": False,   # the int4 branch needs CUDA kernels; exercise the FP8 path
             "_layer_prefill_step": _fake_step,
             "fp8_epilogue_scale": lambda raw, sa, sb, out_dtype=torch.float32: raw,
         }

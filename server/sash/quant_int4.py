@@ -57,9 +57,17 @@ def dense_weight(name: str, shape) -> bool:
     return name.endswith(".weight") and len(shape) == 2
 
 
+# Tensors the engine reads as dense tables rather than matmul weights. The
+# vision position table is interpolated per frame, so it stays BF16: quantizing it
+# buys ~5 MiB and costs spatial precision.
+_DENSE_TABLES = ("pos_embed.weight",)
+
+
 def quantizable(name: str, shape) -> bool:
     """True iff this tensor is a dense 2-D weight whose K divides into groups."""
     if not name.endswith(".weight") or len(shape) != 2:
+        return False
+    if name.endswith(_DENSE_TABLES):
         return False
     cols = int(shape[1])
     return cols % GROUP_SIZE == 0 and cols % PACK == 0 and cols > 0

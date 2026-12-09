@@ -28,7 +28,7 @@ from sash.kernels.attention_backend import (
 )
 from sash.kernels.gdn_t4 import (causal_conv1d_t4, gdn_t4,
                                       fused_rms_norm_gated_t4 as gdn_norm4_contiguous)
-from sash.kernels.kernels import (gemma_rms_norm, fused_add_gemma_rms_norm,
+from sash.kernels.kernels import (gemma_rms_norm, rms_norm, fused_add_gemma_rms_norm,
                              fused_rms_norm_fp8, fused_add_rms_norm_fp8,
                              fp8_epilogue_scale, fused_add_rms_norm_fp8_scaled,
                              fused_silu_mul_fp8, fused_silu_mul_bf16, fused_silu_mul_fp8_scaled,
@@ -675,6 +675,11 @@ def _load_weights_int4(path):
         return sd[key].to(DTYPE).to(DEVICE)
 
     def q4w(key):
+        # Artifacts converted with `--no-vision` keep the vision tower in BF16, so a
+        # matrix may arrive dense instead of packed; the GEMM shim takes BF16 as-is.
+        t = read(key)
+        if t.dtype not in (torch.uint32, torch.int32):
+            return t.to(DTYPE).to(DEVICE)
         return _W4(*q4.load_int4_triple(read, key, DEVICE))
 
     w = W()
@@ -743,7 +748,11 @@ def _load_weights_int4(path):
                          "in_proj_b.weight", "in_proj_a.weight")]
             lw.in_fp8 = _W4(*q4.cat_int4_rows(in_parts))
             lw.in_s = None
-            lw.in_split = tuple(part[0].shape[0] for part in in_parts)
+            # The decode paths unpack (iqkv, iz, ib) and split b/a with the same count,
+            # so in_split must carry three entries like the FP8 loader does.
+            if in_parts[2][0].shape[0] != in_parts[3][0].shape[0]:
+                raise ValueError("in_proj_b and in_proj_a must have the same row count")
+            lw.in_split = tuple(part[0].shape[0] for part in in_parts[:3])
             lw.out_fp8 = q4w(dp + "out_proj.weight")
             lw.out_s = None
         w.layers.append(lw)
@@ -1078,7 +1087,9 @@ def dn_prefill(h, sa, lw, ex, i, return_scaled: bool = False):
     z4d   = z.view(B, T, LOCAL_DN_VAL_HEADS, DN_DIM)
     if INT4:
         # BF16 twin of fused_rms_norm_gated_fp8: per-head RMSNorm * w * silu(z).
-        gated = gemma_rms_norm(out.reshape(B * T, LOCAL_DN_VAL_HEADS, DN_DIM), lw.normw)
+        # The gated norm scales by the plain weight (no `1 + w` offset), so it must
+        # not use the Gemma-style norm here.
+        gated = rms_norm(out.reshape(B * T, LOCAL_DN_VAL_HEADS, DN_DIM), lw.normw)
         gated = gated * F.silu(z4d.reshape(B * T, LOCAL_DN_VAL_HEADS, DN_DIM))
         return fp8w_bf16a_gemm(gated.view(B, T, v_inner), lw.out_fp8, lw.out_s)
     gated_fp8, sa2 = fused_rms_norm_gated_fp8(out.reshape(B * T, LOCAL_DN_VAL_HEADS, DN_DIM),
@@ -1735,7 +1746,7 @@ def _vit_forward_eager(pixel_values, grid_thw, vit_w):
     return torch.cat(outputs, dim=0)
 
 
-VIT_GRAPH_MAX_SHAPES = 2
+VIT_GRAPH_MAX_SHAPES = config.get_int("VIT_GRAPH_MAX_SHAPES")
 
 
 def vit_forward(pixel_values, grid_thw, vit_w):

@@ -83,6 +83,50 @@ def _gemma_rms_norm_kernel(
         tl.store(O_ptr + cols, normed * (1.0 + w).to(tl.bfloat16), mask=mask)
 
 
+
+@triton.jit
+def _rms_norm_kernel(
+    X_ptr, W_ptr, O_ptr,
+    stride_x_row,
+    D:     tl.constexpr,
+    BLOCK: tl.constexpr,
+    EPS:   tl.constexpr,
+):
+    row   = tl.program_id(0)
+    X_ptr = X_ptr + row * stride_x_row
+    cols  = tl.arange(0, BLOCK)
+    mask  = cols < D
+    x     = tl.load(X_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    rms_inv = tl.rsqrt(tl.sum(x * x) / D + EPS)
+    for off in range(0, D, BLOCK):
+        c    = off + tl.arange(0, BLOCK)
+        m    = c < D
+        xv   = tl.load(X_ptr + c, mask=m, other=0.0).to(tl.float32)
+        w    = tl.load(W_ptr + c, mask=m, other=0.0).to(tl.float32)
+        normed = (xv * rms_inv).to(tl.bfloat16)
+        tl.store(O_ptr + row * D + c, normed * w.to(tl.bfloat16), mask=m)
+
+
+def rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Standard RMSNorm: out = (x / rms(x)) * w.  x: [..., D]  w: [D].
+
+    Unlike `gemma_rms_norm` there is no ``1 + w`` offset: the GDN gated norm
+    (`fused_rms_norm_gated_fp8`, `fused_rms_norm_gated_t4`) scales by the plain
+    weight, so the BF16 twin of that path has to match.
+    """
+    orig_shape = x.shape
+    x2d  = x.reshape(-1, orig_shape[-1])
+    rows, D = x2d.shape
+    out  = torch.empty(rows, D, dtype=x.dtype, device=x.device)
+    BLOCK = triton.next_power_of_2(D)
+    _rms_norm_kernel[(rows,)](
+        x2d, w, out,
+        x2d.stride(0),
+        D=D, BLOCK=BLOCK, EPS=eps,
+        num_warps=max(1, min(16, BLOCK // 64)),
+    )
+    return out.reshape(orig_shape)
+
 def gemma_rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """GemmaRMSNorm: out = (x / rms(x)) * (1 + w).  x: [..., D]  w: [D]."""
     orig_shape = x.shape
