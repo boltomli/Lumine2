@@ -14,6 +14,14 @@ plus full-server runs on an RTX 4050 Laptop (6141 MiB, 360p) and an RTX 4060 Lap
 Frame size is part of the profile because it is not just bandwidth: on a 20-SM card
 1280x720 costs 25-60 s per turn while 640x360 costs 0.7-2.3 s, and the difference is
 in the language prefill, not the vision tower (measured: 0.47 s at 720p).
+
+MAX_LEN is sized for a *game* prompt, not for the model's ceiling. The server's own
+default prompt is ~895 tokens, but the client sends a game prompt plus the mode
+ending, and a thought on top of that: measured 2419 tokens for the first request of
+`client/prompts/games/cyberpunk_2077_cn.txt` in reasoning mode. A MAX_LEN below that
+returns HTTP 507 on the very first request, and every retained reasoning round adds
+another ~490 tokens (360p) or ~1143 tokens (720p). The profiles therefore carry room
+for the prompt plus several rounds; `client_prompt_tokens` measures the real prompt.
 """
 from __future__ import annotations
 
@@ -21,12 +29,29 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 import json
 
-# Measured device demand of the running server, MiB. Includes the CUDA context.
-DEMAND_MIB = {
-    "720p": 6100,     # RTX 4060 8188 MiB: 6039-6083 steady, 6241 startup peak at MAX_LEN=5120
-    "360p": 4790,     # RTX 4050 6141 MiB: 5837 peak with the desktop holding 1060 MiB
-    "minimal": 4700,
+# Device demand of the running server itself, MiB: the weights, the KV cache,
+# the draft cache, the activations and the CUDA context, but NOT whatever else the
+# desktop already holds on the card (the launcher compares this against free VRAM,
+# which is measured after the desktop's usage). Measured on an RTX 4060 Laptop
+# (8188 MiB, desktop holding 232 MiB) with a real game prompt, reasoning mode and
+# a thought every turn; the whole-card peaks were 6421 / 6033 / 5963 MiB.
+BASE_DEMAND_MIB = {
+    "720p": 6189,     # 1280x720 frames, MAX_LEN 16384, 6 thought rounds
+    "360p": 5801,     # 640x360 frames, MAX_LEN 8192, 6 thought rounds
+    "minimal": 5731,  # 640x360 frames, MAX_LEN 4096, 3 thought rounds
 }
+# The MAX_LEN each base demand above was measured at.
+BASE_MAX_LEN = {"720p": 16384, "360p": 8192, "minimal": 4096}
+# KV cache cost per token. Only the 8 full-attention layers of the 32-layer model keep
+# a cache (8 layers x 4 kv heads x 256 head dim x 2 x fp8 = 16 KiB); measured 92 MiB
+# per 6144 tokens on an RTX 4060 Laptop.
+KV_MIB_PER_TOKEN = 15.3 / 1024
+
+
+def _demand_mib(name: str, max_len: int) -> int:
+    """Whole-server demand of a profile, with the KV cache sized by MAX_LEN."""
+    return round(BASE_DEMAND_MIB[name]
+                 + (max_len - BASE_MAX_LEN[name]) * KV_MIB_PER_TOKEN)
 # Room a profile needs on top of its demand before it is chosen: the allocator and the
 # next prefill's transients grow with the prompt, and the driver falls back to shared
 # memory instead of failing when that room runs out - a prefill that takes 3 s then
@@ -47,6 +72,7 @@ class Profile:
     vit_graph_shapes: int
     action_window_frames: int
     reasoning_history_rounds: int
+    force_thinking_steps: int
     frame_size: str
     demand_mib: int
     note: str
@@ -71,30 +97,44 @@ class Profile:
         }
 
     def with_overrides(self, **overrides) -> "Profile":
-        """Manual overrides from the launcher; `None` values are ignored."""
+        """Manual overrides from the launcher; `None` values are ignored.
+
+        Raising MAX_LEN also raises the demand, because the KV cache is sized by
+        MAX_LEN; a launcher that fits a profile at 2048 tokens must not claim it
+        fits at 16384.
+        """
         change = {key: value for key, value in overrides.items() if value is not None}
-        return replace(self, **change) if change else self
+        if not change:
+            return self
+        if "max_len" in change and "demand_mib" not in change:
+            change["demand_mib"] = _demand_mib(self.name, change["max_len"])
+        return replace(self, **change)
 
 
 PROFILES = {
-    "720p": Profile("720p", max_len=8192, mtp_kv_len=2048, vit_graph_shapes=2,
-                    action_window_frames=6, reasoning_history_rounds=3,
-                    frame_size="1280x720", demand_mib=DEMAND_MIB["720p"],
-                    note="8 GB-class card: full 1280x720 frames"),
-    "360p": Profile("360p", max_len=2048, mtp_kv_len=128, vit_graph_shapes=0,
-                    action_window_frames=2, reasoning_history_rounds=2,
-                    frame_size="640x360", demand_mib=DEMAND_MIB["360p"],
-                    note="6 GB-class card, or an 8 GB card shared with a desktop"),
-    "minimal": Profile("minimal", max_len=1536, mtp_kv_len=64, vit_graph_shapes=0,
-                       action_window_frames=2, reasoning_history_rounds=0,
-                       frame_size="640x360", demand_mib=DEMAND_MIB["minimal"],
-                       note="last resort: smallest KV and draft cache"),
+    "720p": Profile("720p", max_len=16384, mtp_kv_len=2048, vit_graph_shapes=2,
+                    action_window_frames=6, reasoning_history_rounds=6,
+                    force_thinking_steps=1,
+                    frame_size="1280x720", demand_mib=_demand_mib("720p", 16384),
+                    note="8 GB-class card: full 1280x720 frames, room for 6 thought rounds"),
+    "360p": Profile("360p", max_len=8192, mtp_kv_len=128, vit_graph_shapes=0,
+                    action_window_frames=2, reasoning_history_rounds=6,
+                    force_thinking_steps=1,
+                    frame_size="640x360", demand_mib=_demand_mib("360p", 8192),
+                    note="8 GB card with a game on it, or a 6 GB card with the game elsewhere"),
+    "minimal": Profile("minimal", max_len=4096, mtp_kv_len=64, vit_graph_shapes=0,
+                       action_window_frames=2, reasoning_history_rounds=3,
+                       force_thinking_steps=1,
+                       frame_size="640x360", demand_mib=_demand_mib("minimal", 4096),
+                       note="6 GB card: smallest KV and draft cache, 3 thought rounds"),
 }
 ORDER = ("720p", "360p", "minimal")
 
-# Prompt budget sanity: the default system prompt is ~895 tokens, and the image costs
-# 220 tokens at 640x360 / 880 at 1280x720, so MAX_LEN below ~1200 cannot serve a frame.
-SYSTEM_PROMPT_TOKENS = 895
+# Prompt budget sanity: the client's system prompt is a game prompt plus the mode
+# ending, measured at 2419 tokens for the first reasoning-mode request of
+# cyberpunk_2077_cn.txt. This constant is the fallback for callers that cannot
+# measure the client prompts; the launcher measures them instead.
+SYSTEM_PROMPT_TOKENS = 2600
 IMAGE_TOKENS = {"640x360": 220, "1280x720": 880}
 
 
@@ -129,14 +169,52 @@ def select_profile(free_mib: int, requested: str = "auto") -> tuple[Profile, str
 
 
 def check_prompt_budget(profile: Profile, frame_size: str | None = None,
-                        output_tokens: int = 48) -> str | None:
-    """Return a warning when MAX_LEN cannot hold the system prompt plus one frame."""
-    tokens = SYSTEM_PROMPT_TOKENS + image_tokens(frame_size or profile.frame_size) + output_tokens
+                        output_tokens: int = 48,
+                        prompt_tokens: int | None = None) -> str | None:
+    """Return a warning when MAX_LEN cannot hold the system prompt plus one frame.
+
+    `prompt_tokens` is the measured size of the system prompt the client sends; the
+    conservative constant is used when it is not known.
+    """
+    prompt = SYSTEM_PROMPT_TOKENS if prompt_tokens is None else prompt_tokens
+    tokens = prompt + image_tokens(frame_size or profile.frame_size) + output_tokens
     if profile.max_len >= tokens:
         return None
     return (f"MAX_LEN={profile.max_len} is below the ~{tokens} tokens a single frame needs "
-            f"(system prompt {SYSTEM_PROMPT_TOKENS} + image + output); the server would answer "
+            f"(system prompt {prompt} + image + output); the server would answer "
             f"HTTP 507")
+
+
+def client_prompt_tokens(client_dir: str | Path, model_path: str | Path | None = None) -> int | None:
+    """Measured size of the longest system prompt the client can send, in tokens.
+
+    The client concatenates `prompts/games/<game>.txt` with the mode ending in
+    `prompts/modes/`, so the budget has to be measured on that pair, not on the
+    server's own default prompt. Returns None when the client directory or the
+    tokenizer is unavailable, so the caller can fall back to the constant.
+    """
+    client_dir = Path(client_dir)
+    games = client_dir / "prompts" / "games"
+    modes = client_dir / "prompts" / "modes"
+    if not games.is_dir() or not modes.is_dir():
+        return None
+    endings = sorted(p for p in modes.glob("*.txt")
+                      if p.name.split(".")[0] in {"reasoning", "instant"})
+    if not endings:
+        return None
+    try:
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(str(model_path) if model_path else None)
+    except Exception:
+        return None
+    best = 0
+    for game in sorted(games.glob("*.txt")):
+        body = game.read_text(encoding="utf-8-sig").rstrip()
+        for ending in endings:
+            text = body + "\n\n" + ending.read_text(encoding="utf-8-sig").strip()
+            best = max(best, len(tokenizer(text, add_special_tokens=False)["input_ids"]))
+    return best
 
 
 def describe(profile: Profile) -> str:
@@ -147,7 +225,8 @@ def describe(profile: Profile) -> str:
         f"MAX_LEN        {profile.max_len} tokens",
         f"MTP_KV_LEN     {profile.mtp_kv_len}",
         f"action window  {profile.action_window_frames} frames, "
-        f"{profile.reasoning_history_rounds} reasoning rounds",
+        f"{profile.reasoning_history_rounds} reasoning rounds, "
+        f"a thought every {profile.force_thinking_steps} step(s)",
         f"vision graphs  {profile.vit_graph_shapes}",
         f"demand         {profile.demand_mib} MiB (+ {MARGIN_MIB} MiB margin)",
     ])

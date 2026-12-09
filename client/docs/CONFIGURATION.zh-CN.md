@@ -201,6 +201,11 @@
       <td valign="top" style="overflow-wrap: anywhere;"><code>1280x720</code></td>
     </tr>
     <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--step-interval</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">每隔多少秒抓一帧并请求一次动作（<code>0</code> 表示保持默认节奏：服务端一回复就立刻执行）。用于解谜、策略类玩法：压低观察频率、给模型更多思考时间。两帧之间游戏仍在推进，客户端会把这一真实节奏写进系统提示词</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>0</code></td>
+    </tr>
+    <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>--no-crop-window</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">截取整个显示器画面，而不是自动裁剪到当前游戏窗口客户区。仅限 Windows；Linux 始终捕获整个显示器</td>
       <td valign="top" style="overflow-wrap: anywhere;">关闭</td>
@@ -270,6 +275,8 @@ Adaptive Thinking：需要重新规划时输出思考与动作，其他帧只输
 - `prompts/games/<游戏>.txt` 是两种模式共用的部分（模式说明、输出格式、按键和玩法），写到 `**运行模式**`（英文模板为 `**Operating Mode**`）之前为止。内置提示词采用 `<game>_cn.txt` / `<game>_en.txt` 命名（如 `cyberpunk_2077_cn.txt`、`genshin_impact_en.txt`、`spider_man_2_cn.txt`）。
 - `prompts/modes/<模式>.txt` 是对应模式的结尾（运行模式、目标，以及 Adaptive Thinking / `reasoning` 模式的历史思考说明）。文件名以 `_en` 结尾时自动匹配英文结尾 `<模式>.en.txt`。
 
-拼接后只替换占位符：`<instruction>` 替换为任务目标，`<history_rounds>` 替换为服务端返回的 `reasoning_history_rounds`。
+拼接后替换占位符：`<instruction>` 替换为任务目标，`<history_rounds>` 替换为服务端返回的 `reasoning_history_rounds`，`<obs_interval>` 替换为本次运行的真实采样间隔（默认 `200ms`，`--step-interval 5` 时为 `5s`）。
 
-**新增与自定义提示词：** 新增游戏时，复制 `prompts/games/` 中已有的文件为 `prompts/games/<game>_cn.txt`（或 `_en.txt`），修改按键与玩法部分即可。推荐使 system prompt 的语言与游戏内使用的语言保持一致。你也可以自由添加或修改任意游戏的 system prompt，例如补充游戏背景知识、机制说明、注意事项或游玩策略，来引导模型行为并进一步提升其能力。
+未写 `<obs_interval>` 的提示词保持原文；使用 `--step-interval` 时，客户端会在系统提示词末尾追加一段“本次运行的观察节奏”说明，告诉模型两帧之间游戏仍在推进，不要把画面当成静止。
+
+**新增与自定义提示词：** 仓库自带 `puzzle_generic_cn.txt` / `puzzle_generic_en.txt` 两套通用解谜游戏模板（含通用键位表与解谜策略），复制后按你的游戏改写“当前进行的游戏”和“当前游戏的基础按键介绍”两节即可。新增其他游戏时，同样复制 `prompts/games/` 中已有的文件为 `prompts/games/<game>_cn.txt`（或 `_en.txt`），修改按键与玩法部分即可。推荐使 system prompt 的语言与游戏内使用的语言保持一致。你也可以自由添加或修改任意游戏的 system prompt，例如补充游戏背景知识、机制说明、注意事项或游玩策略，来引导模型行为并进一步提升其能力。

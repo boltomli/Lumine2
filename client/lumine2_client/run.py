@@ -109,6 +109,12 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
 
     instruction = args.instruction
     user_mouse_pause_secs = max(0.0, float(getattr(args, "user_mouse_pause_ms", 0.0)) / 1000.0)
+    # Paced runs capture one frame every `step_interval` seconds instead of as
+    # soon as the server replies. The interval is anchored on the capture, so the
+    # action for a frame lands one interval after the previous one, and the frame
+    # is captured when its slot opens rather than earlier.
+    step_interval = max(0.0, float(getattr(args, "step_interval", 0.0)))
+    next_capture_at = 0.0
     settings = getattr(args, "action_continuity", ContinuitySettings())
     continuity = ActionContinuity(settings, args.action_profile) if settings.mode == "adaptive" else None
     latency = LatencyEstimate() if continuity is not None else None
@@ -141,12 +147,16 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
             records.popleft()
 
     def submit_observation():
-        nonlocal requests, requested_at
+        nonlocal requests, requested_at, next_capture_at
         game._check_stop()
         obs, metadata = game.observe()
+        if step_interval:
+            # The next capture opens one interval after this one.
+            next_capture_at = time.monotonic() + step_interval
         if continuity is not None:
             requested_at = time.monotonic()
-        observations[requests] = dict(metadata, request_queued_at_unix=time.time(), instruction=instruction)
+        observations[requests] = dict(metadata, request_queued_at_unix=time.time(),
+                                     instruction=instruction, step_interval_s=step_interval)
         future = inference_executor.submit(
             infer_action, model_client, obs,
             instruction, {"role": "system", "content": system_prompt},
@@ -265,12 +275,21 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
                               f"discarding and retrying in {retry.delay:g}s: "
                               f"{record.get('error', 'Model returned no action frames')}", flush=True)
 
-                if pending is None and executing is None:
+                if pending is None and executing is None and not (step_interval and queued is not None):
                     # An early reply waits for the current batch to finish. A late
                     # reply ends the idle wait immediately. In both cases sample
                     # NOW, before dispatching the returned action, not at reply
                     # arrival or batch completion if the other is still pending.
+                    # A paced run samples only when no action is waiting to be
+                    # dispatched, so the frame shows the game after the last step.
                     if (args.max_steps == 0 or requests < args.max_steps) and retry.remaining() == 0:
+                        if step_interval:
+                            # Wait for the capture slot; the frame is taken when it
+                            # opens, so the model sees the game as it is now.
+                            remaining = next_capture_at - time.monotonic()
+                            if remaining > 0:
+                                game._wait(min(0.05, remaining))
+                                continue
                         if recovery_record is not None:
                             # Both workers are idle; no request or action can race
                             # the server reset. Capture a new frame only afterwards.

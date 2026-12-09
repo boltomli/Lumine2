@@ -31,6 +31,14 @@
       "instruction": "Progress through the main storyline",
       "handoff_release_keys": ["W", "A", "S", "D"],
       "process_name": "Spider-Man2.exe"
+    },
+    "puzzle_generic_cn": {
+      "instruction": "观察场景，推理机关逻辑，用最少的操作解开当前谜题",
+      "handoff_release_keys": ["W", "A", "S", "D"]
+    },
+    "puzzle_generic_en": {
+      "instruction": "Read the scene, work out the mechanism, and solve the current puzzle with as few actions as possible",
+      "handoff_release_keys": ["W", "A", "S", "D"]
     }
   }
 }

@@ -201,6 +201,11 @@ For comparisons across modes, use `action_slices_finished_monotonic` or `action_
       <td valign="top" style="overflow-wrap: anywhere;"><code>1280x720</code></td>
     </tr>
     <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--step-interval</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Capture one frame and request one action every N seconds (<code>0</code> keeps the default pace: act as soon as the server replies). For puzzle and strategy play: fewer observations, more time for the model to think. The game keeps running between frames, and the client states this real cadence in the system prompt</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>0</code></td>
+    </tr>
+    <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>--no-crop-window</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">Capture the full monitor instead of cropping to the focused game window client area. Windows only; Linux always captures the full monitor</td>
       <td valign="top" style="overflow-wrap: anywhere;">Off</td>
@@ -270,6 +275,8 @@ The system prompt has two parts:
 - `prompts/games/<game>.txt` is shared by both modes and contains the mode description, output format, controls, and gameplay instructions (ending before the `**Operating Mode**` / `**运行模式**` section). Built-in prompts follow the `<game>_en.txt` / `<game>_cn.txt` convention (e.g., `cyberpunk_2077_en.txt`, `genshin_impact_cn.txt`, `spider_man_2_en.txt`).
 - `prompts/modes/<mode>.txt` supplies the mode-specific ending: operating mode, objective, and—for Adaptive Thinking (`reasoning`)—history instructions. Prompts ending in `_en` automatically pair with `<mode>.en.txt`.
 
-After joining them, `<instruction>` is replaced with the task objective and `<history_rounds>` with the server's `reasoning_history_rounds`.
+After joining them, `<instruction>` is replaced with the task objective, `<history_rounds>` with the server's `reasoning_history_rounds`, and `<obs_interval>` with the real sampling interval of the run (`200ms` by default, `5s` with `--step-interval 5`).
 
-**Adding or customizing prompts:** To add a new game, copy an existing file in `prompts/games/` to `prompts/games/<game>_en.txt` (or `_cn.txt`) and adapt its controls and gameplay section. We recommend matching the system prompt language to the game's in-game language. You can also freely customize or expand any system prompt—for example, by adding game-specific knowledge, mechanics, tips, or strategies—to steer the agent's behavior and improve its performance.
+A prompt without `<obs_interval>` keeps its original wording. With `--step-interval`, the client appends a short "Runtime cadence" note to the system prompt so the model knows the game keeps running between two frames.
+
+**Adding or customizing prompts:** The repository ships two generic puzzle-game templates, `puzzle_generic_cn.txt` and `puzzle_generic_en.txt`, with a common key list and puzzle strategy; copy one and rewrite the "Current game" and "Current game's basic controls" sections for your game. To add any other game, copy an existing file in `prompts/games/` to `prompts/games/<game>_en.txt` (or `_cn.txt`) and adapt its controls and gameplay section. We recommend matching the system prompt language to the game's in-game language. You can also freely customize or expand any system prompt—for example, by adding game-specific knowledge, mechanics, tips, or strategies—to steer the agent's behavior and improve its performance.

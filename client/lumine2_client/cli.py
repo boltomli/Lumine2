@@ -30,6 +30,10 @@ def parse_args(argv=None):
     parser.add_argument("--max-steps", type=int, default=0, help="0 runs until Ctrl+F12")
     parser.add_argument("--frame-size", default=None,
                         help="Max model input resolution WxH (e.g. 1280x720, 960x540, 864x480, 640x360, or auto; capped at 1920x1080; overrides LUMINE_FRAME_SIZE, default: 1280x720)")
+    parser.add_argument("--step-interval", type=float, default=0.0,
+                        help="Capture one frame and request one action every N seconds; "
+                             "0 keeps the default pace (act as soon as the server replies). "
+                             "Use 5 for a deliberate, puzzle-style agent.")
     parser.add_argument("--no-crop-window", action="store_true",
                         help="Capture the full monitor instead of cropping to the focused game window")
     parser.add_argument("--user-mouse-pause-ms", type=float, default=0.0,
@@ -57,6 +61,8 @@ def parse_args(argv=None):
         parser.error("--start-delay must be finite and >= 0")
     if not 0 <= args.user_mouse_pause_ms < float("inf"):
         parser.error("--user-mouse-pause-ms must be finite and >= 0")
+    if not 0 <= args.step_interval < float("inf"):
+        parser.error("--step-interval must be finite and >= 0")
     if args.monitor_index < 1 or args.max_steps < 0:
         parser.error("--monitor-index must be >= 1 and --max-steps must be >= 0")
     args.frame_size = args.frame_size or os.environ.get("LUMINE_FRAME_SIZE") or DEFAULT_FRAME_SIZE
@@ -122,7 +128,39 @@ def load_prompt(game, mode):
     return body + "\n\n" + ending
 
 
-def build_system_prompt(template, instruction, history_rounds=None):
+def sample_interval_text(step_interval):
+    """How the sampling interval is written in the system prompt.
+
+    The protocol's nominal interval is 200 ms; a paced run tells the model the real
+    one, so it does not assume the screen is frozen between two frames.
+    """
+    if not step_interval or step_interval <= 0:
+        return "200ms"
+    return f"{step_interval:g}s"
+
+
+CADENCE_NOTE_EN = (
+    "[Runtime cadence] Frames are really sampled every {interval}, while each action still "
+    "covers only 200 ms (6 slices of 33 ms). The game keeps running between two frames: "
+    "enemies, NPCs and mechanisms may have moved or triggered. Judge the situation from the "
+    "current frame only, and do not assume the screen is continuous."
+)
+CADENCE_NOTE_CN = (
+    "【本次运行的观察节奏】画面实际每隔 {interval} 采样一次，而每步动作仍然只覆盖 200ms"
+    "（6 个 33ms 时间片）。两帧之间游戏仍在推进：敌人、NPC、机关都可能已经移动或触发。"
+    "请只根据当前画面判断局势，不要假设画面是连续的。"
+)
+
+
+def cadence_note(step_interval, language="zh"):
+    """Extra system prompt lines describing a paced run, or an empty string."""
+    if not step_interval or step_interval <= 0:
+        return ""
+    template = CADENCE_NOTE_CN if language == "zh" else CADENCE_NOTE_EN
+    return template.format(interval=sample_interval_text(step_interval))
+
+
+def build_system_prompt(template, instruction, history_rounds=None, obs_interval=None):
     """Fill the runtime placeholders of a complete system prompt template."""
     if "<instruction>" not in template:
         raise ValueError("System prompt template is missing the <instruction> placeholder")
@@ -130,6 +168,9 @@ def build_system_prompt(template, instruction, history_rounds=None):
         if history_rounds is None:
             raise ValueError("Template contains <history_rounds>, but the server did not report reasoning_history_rounds")
         template = template.replace("<history_rounds>", str(history_rounds))
+    if "<obs_interval>" in template:
+        # Without an explicit interval the prompt keeps the protocol's nominal one.
+        template = template.replace("<obs_interval>", obs_interval or "200ms")
     return template.replace("<instruction>", instruction)
 
 
@@ -159,7 +200,13 @@ def run_evaluation(run_loop, argv=None):
             server_config = stop.call(client.check_server_config, log_path=save_path)
             prompt = load_prompt(args.game, client.mode)
             system_prompt = build_system_prompt(
-                prompt, args.instruction, server_config.get("reasoning_history_rounds"))
+                prompt, args.instruction, server_config.get("reasoning_history_rounds"),
+                obs_interval=sample_interval_text(args.step_interval))
+            note = cadence_note(args.step_interval, prompt_language(args.game))
+            if note:
+                system_prompt += "\n\n" + note
+                print(f"Cadence: one action every {args.step_interval:g}s "
+                      f"(frames sampled at {sample_interval_text(args.step_interval)}).", flush=True)
             model = InterruptibleModel(client, stop)
             # Reset before the countdown so server setup cannot consume switch time.
             model.reset()

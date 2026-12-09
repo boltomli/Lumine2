@@ -60,16 +60,31 @@ python start-int4-local.py --model ... -- --log-file run.jsonl   # `--` 之后�
 
 ### 档位表（`server/sash/local_profile.py`）
 
-| 档位 | MAX_LEN | MTP_KV | 视觉塔图 | 动作窗 / 思考轮 | 帧 | 整机需求 | 适用 |
-|---|---:|---:|---:|---|---:|---:|---|
-| `720p` | 8192 | 2048 | 2 | 6 / 3 | 1280×720 | 6100 MiB | ≥8 GB 独显 |
-| `360p` | 2048 | 128 | 0 | 2 / 2 | 640×360 | 4790 MiB | 6 GB，或 8 GB 与桌面共用 |
-| `minimal` | 1536 | 64 | 0 | 2 / 0 | 640×360 | 4700 MiB | 兜底 |
+| 档位 | MAX_LEN | MTP_KV | 视觉塔图 | 动作窗 / 思考轮 | 帧 | 服务端占用 | 整机峰值 | 适用 |
+|---|---:|---:|---:|---|---:|---:|---:|---|
+| `720p` | 16384 | 2048 | 2 | 6 / 6 | 1280×720 | 6189 MiB | 6421 MiB | ≥8 GB 独显 |
+| `360p` | 8192 | 128 | 0 | 2 / 6 | 640×360 | 5801 MiB | 6033 MiB | 8 GB 与游戏共用 |
+| `minimal` | 4096 | 64 | 0 | 2 / 3 | 640×360 | 5731 MiB | 5963 MiB | 6 GB 卡 |
+
+“服务端占用”是服务端自己的分配（权重 + KV + 草稿缓存 + 激活 + CUDA 上下文），
+启动器拿它和**空闲显存**比较；`nvidia-smi` 的整机峰值还包含桌面自己占的那部分。
+两列都是在 RTX 4060 Laptop（8188 MiB、桌面占 232 MiB）上用**真实游戏提示词**、
+reasoning 模式、每轮强制思考实测出来的：720p 跑满 8 轮、360p 与 minimal 各 6 轮，
+没有出现 507 或上下文溢出。
+
+三个档位都**每轮强制思考一次**（`--force-thinking-steps 1`），适合解谜、策略类玩法：
+模型每一步先推理再动作，动作频率由推理耗时决定，而不是 200 ms 一次。
 
 选择规则：`demand + 224 MiB 余量 ≤ 空闲显存`，取满足条件的最大档。余量不是保守，
 是因为显存不够时 WDDM 会**静默回退到共享内存**而不是报错（见 §4.3）。
-`MAX_LEN` 另有硬约束：系统提示约 895 token，640×360 图像 220 token、1280×720 是 880，
-所以 `MAX_LEN` 低于约 1200 会直接返回 HTTP 507，启动脚本会提前警告。
+`demand` 随 `MAX_LEN` 变化：KV 缓存只有 32 层里的 8 层 full_attention 在用，
+每 token 约 15.3 KiB（实测：+6144 token ≈ +92 MiB），所以抬高 `MAX_LEN` 几乎不花钱。
+
+`MAX_LEN` 的硬约束来自**游戏提示词**，不是服务端默认提示（895 token）：启动器会用模型
+tokenizer 实测 `client/prompts/` 里最长的“游戏提示 + 模式结尾”（当前 1688 token），
+第一次 reasoning 请求还要加图像（640×360 是 220 token、1280×720 是 880）和一段思考，
+约 2.4k token。`MAX_LEN` 低于这个数会直接返回 **HTTP 507**（连第一轮都跑不起来），
+启动脚本会提前警告。每多保留一轮思考，再加约 490 token（360p）或 1143 token（720p）。
 
 ### 不用脚本时的等价环境变量
 
@@ -77,11 +92,11 @@ python start-int4-local.py --model ... -- --log-file run.jsonl   # `--` 之后�
 MODEL_PATH=<int4 产物> WEIGHT_QUANT=int4 \
 GRAMMAR_SPARSE_HEAD=0 PHASE_ADAPTIVE_DRAFT=0 MTP_ACTION_GRAMMAR=0 \
 PINNED_EMBED_OFFLOAD=1 EMBED_HOST_DTYPE=int4 \
-MAX_LEN=2048 MTP_KV_LEN=128 KV_CACHE_DTYPE=fp8 \
+MAX_LEN=8192 MTP_KV_LEN=128 KV_CACHE_DTYPE=fp8 \
 VISION_FEATURE_CACHE=0 REASONING_DRAFT_VOCAB=0 VIT_GRAPH_MAX_SHAPES=0 \
 TRIM_MEMORY_AFTER_WARMUP=1 \
 python -m sash.server --host 127.0.0.1 --port 8000 --action-window-frames 2 \
-    --reasoning-history-rounds 2 --no-reasoning
+    --reasoning-history-rounds 6 --force-thinking-steps 1
 ```
 
 `SKIP_ENGINE_WARMUP`：`0`（默认）启动 ~200 s、首帧即快；`1` 启动 17–30 s、首帧补一次 Triton JIT

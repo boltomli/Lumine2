@@ -83,6 +83,10 @@ def main(argv=None) -> int:
     parser.add_argument("--mtp-kv", type=int, help="override MTP_KV_LEN (draft cache entries)")
     parser.add_argument("--vit-graphs", type=int, help="override VIT_GRAPH_MAX_SHAPES")
     parser.add_argument("--action-window", type=int, help="override ACTION_WINDOW_FRAMES")
+    parser.add_argument("--rounds", type=int, help="override REASONING_HISTORY_ROUNDS")
+    parser.add_argument("--force-thinking", type=int, help="override FORCE_THINKING_STEPS")
+    parser.add_argument("--client-dir", default=str(SERVER.parent / "client"),
+                        help="client directory whose game prompts set the prompt budget")
     parser.add_argument("--no-warmup", action="store_true",
                         help="skip the engine warmup: start in ~20 s, first request pays Triton JIT")
     parser.add_argument("--instant", action="store_true", help="instant (action-only) mode")
@@ -114,12 +118,16 @@ def main(argv=None) -> int:
     profile, reason = profiles.select_profile(free_mib, args.profile)
     profile = profile.with_overrides(
         max_len=args.max_len, mtp_kv_len=args.mtp_kv, vit_graph_shapes=args.vit_graphs,
-        action_window_frames=args.action_window, frame_size=args.frame)
-    warning = profiles.check_prompt_budget(profile, args.frame)
+        action_window_frames=args.action_window, frame_size=args.frame,
+        reasoning_history_rounds=args.rounds, force_thinking_steps=args.force_thinking)
+    prompt_tokens = profiles.client_prompt_tokens(args.client_dir, model)
+    warning = profiles.check_prompt_budget(profile, args.frame, prompt_tokens=prompt_tokens)
 
     print(f"model    {model}  ({artifact['shards']} shards, {artifact['tensors']} tensors)")
     print(f"gpu      {total_mib - free_mib:5d} MiB used, {free_mib} MiB free of {total_mib} MiB")
     print(f"choice   {reason}")
+    if prompt_tokens:
+        print(f"prompt   {prompt_tokens} tokens (measured from {args.client_dir}/prompts)")
     print(profiles.describe(profile))
     if warning:
         print(f"warning  {warning}")
@@ -138,8 +146,10 @@ def main(argv=None) -> int:
                    "--idle-reset-secs", "3600",
                    "--reasoning" if reasoning else "--no-reasoning"]
     if reasoning:
-        # --reasoning-history-rounds is rejected in instant mode by the server itself
-        server_args += ["--reasoning-history-rounds", str(profile.reasoning_history_rounds)]
+        # --reasoning-history-rounds and --force-thinking-steps are rejected in
+        # instant mode by the server itself
+        server_args += ["--reasoning-history-rounds", str(profile.reasoning_history_rounds),
+                        "--force-thinking-steps", str(profile.force_thinking_steps)]
     server_args += extra
 
     # Invoke the server the same way start.ps1 / start.sh ultimately do. Delegating to

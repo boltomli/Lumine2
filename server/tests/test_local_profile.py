@@ -22,13 +22,23 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(lp.select_profile(needs["360p"] - 1)[0].name, "minimal")
         self.assertEqual(lp.select_profile(needs["minimal"] + 4000)[0].name, "720p")
 
-    def test_6gb_card_with_a_desktop_lands_on_360p(self):
-        # Measured on the RTX 4050: 6141 MiB total, desktop holding ~1 GiB.
-        for free in (5080, 5200, 5700):
-            profile, reason = lp.select_profile(free)
-            self.assertEqual(profile.name, "360p", free)
-            self.assertEqual(profile.frame_size, "640x360")
-            self.assertIn("free", reason)
+    def test_the_ladder_follows_the_measured_demand(self):
+        # Demand is the server's own allocation, measured with a real game prompt.
+        needs = {name: lp.PROFILES[name].demand_mib + lp.MARGIN_MIB for name in lp.ORDER}
+        self.assertEqual(lp.select_profile(needs["720p"])[0].name, "720p")
+        self.assertEqual(lp.select_profile(needs["360p"])[0].name, "360p")
+        self.assertEqual(lp.select_profile(needs["minimal"])[0].name, "minimal")
+
+    def test_a_card_with_a_desktop_picks_the_small_profile(self):
+        # 6 GB class card: the server's own 5731 MiB leaves too little for the
+        # desktop, so only the smallest profile is offered, and it says so.
+        profile, reason = lp.select_profile(5080)
+        self.assertEqual(profile.name, "minimal")
+        self.assertEqual(profile.frame_size, "640x360")
+        self.assertIn("nothing fits", reason)
+        profile, reason = lp.select_profile(6025)
+        self.assertEqual(profile.name, "360p")
+        self.assertEqual(profile.frame_size, "640x360")
 
     def test_nothing_fits_reports_the_shortfall(self):
         profile, reason = lp.select_profile(3000)
@@ -61,7 +71,7 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(settings["PINNED_EMBED_OFFLOAD"], "1")
         self.assertEqual(settings["EMBED_HOST_DTYPE"], "int4")
         self.assertEqual(settings["KV_CACHE_DTYPE"], "fp8")
-        self.assertEqual((settings["MAX_LEN"], settings["MTP_KV_LEN"]), ("2048", "128"))
+        self.assertEqual((settings["MAX_LEN"], settings["MTP_KV_LEN"]), ("8192", "128"))
 
     def test_overrides_ignore_none_and_apply_values(self):
         profile = lp.PROFILES["360p"]
@@ -76,6 +86,34 @@ class ProfileTests(unittest.TestCase):
         too_small = lp.PROFILES["360p"].with_overrides(max_len=1024)
         warning = lp.check_prompt_budget(too_small)
         self.assertIn("507", warning)
+
+    def test_prompt_budget_uses_the_measured_client_prompt(self):
+        # A measured game prompt is much larger than the server's own default one.
+        profile = lp.PROFILES["360p"].with_overrides(max_len=2048)
+        self.assertIsNone(lp.check_prompt_budget(profile, prompt_tokens=895))
+        warning = lp.check_prompt_budget(profile, prompt_tokens=2419)
+        self.assertIn("507", warning)
+        self.assertIn("2419", warning)
+
+    def test_profiles_room_for_a_game_prompt_and_several_rounds(self):
+        # 2419 tokens for the first reasoning-mode request of a real game prompt.
+        for name in lp.ORDER:
+            profile = lp.PROFILES[name]
+            self.assertIsNone(lp.check_prompt_budget(profile, prompt_tokens=2419), name)
+            self.assertGreaterEqual(profile.max_len, 2419, name)
+            self.assertGreaterEqual(profile.reasoning_history_rounds, 1, name)
+
+    def test_demand_grows_with_the_kv_cache(self):
+        # 15.3 KiB per token: the KV cache holds only the 8 full-attention layers.
+        small = lp.PROFILES["720p"].with_overrides(max_len=8192)
+        big = lp.PROFILES["720p"]
+        self.assertGreater(big.demand_mib, small.demand_mib)
+        self.assertEqual(big.demand_mib - small.demand_mib,
+                         round((big.max_len - small.max_len) * lp.KV_MIB_PER_TOKEN))
+
+    def test_profiles_think_every_step(self):
+        for name in lp.ORDER:
+            self.assertEqual(lp.PROFILES[name].force_thinking_steps, 1, name)
 
     def test_image_token_estimates(self):
         self.assertEqual(lp.image_tokens("640x360"), 220)
