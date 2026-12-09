@@ -15,6 +15,8 @@ All of it lives under `server/` and is independent of the game client. 中文摘
 | int4-weight × BF16-activation GEMM (decode and prefill tiles), row gather | `sash/kernels/int4_gemm.py` | `tests/test_int4_gemm.py` (8) |
 | Zero-copy host-resident `embed_tokens` (int4 or BF16) and output-head shortlist | `sash/kernels/pinned_host.py` | `tests/test_pinned_host.py` (7) |
 | **Weight loading, GEMM dispatch, prefill and MTP wiring in the serving engine** | `sash/engine.py` | `tests/test_int4_engine.py` (4) |
+| Profile selection from free VRAM (the launcher's only decision) | `sash/local_profile.py` | `tests/test_local_profile.py` (15) |
+| Launcher and server-only smoke driver | `start-int4-local.py`, `smoke-int4-local.py` | — |
 | Settings, forced-off companions and startup guards | `sash/config.py` | `tests/test_config.py` (12) |
 | `--int4-smoke` in the installer check | `sash/check_install.py` | — |
 | VRAM + latency measurement on the real shapes | `tests/bench_int4_memory.py` | — |
@@ -51,76 +53,38 @@ vision tower = 404 MiB (its `linear_fc2` has K=4304, so it stays BF16).
 ```bash
 cd server
 
-# 1. Will the checkpoint fit? Reads headers only.
-python -m sash.quant_int4 plan --model-path /models/Lumine2 --ctx 8192 --vram-mib 6141
+# 1. Will the checkpoint fit? Reads the safetensors headers only.
+python -m sash.quant_int4 plan --model-path /models/Lumine2 --ctx 2048 --vram-mib 6141
 
-# 2. Build the int4 artifact (~4.9 GiB of weights).
-python -m sash.quant_int4 convert /models/Lumine2 /models/Lumine2-int4 --drop-mtp
+# 2. Build the int4 artifact (streamed; ~50 s on a laptop, 5.24 GiB out).
+#    Do NOT pass --drop-mtp: dropping the draft head needs the MTP-off decode loop,
+#    which does not exist yet (MTP_ENABLED=0 raises). Shrink MTP_KV_LEN instead.
+python -m sash.quant_int4 convert /models/Lumine2 /models/Lumine2-int4
 
-# 3. Kernel + host-resident embedding check on the real GPU.
+# 3. Kernel + host-resident embedding check on this GPU.
 python -m sash.check_install --int4-smoke
 
-# 4. Measure the trunk's resident bytes and per-token latency on the real shapes.
-python tests/bench_int4_memory.py --max-len 8192 --with-lm-head --with-vision
+# 4. Serve: the launcher picks a profile from free VRAM, prints it, then starts.
+python start-int4-local.py --model /models/Lumine2-int4
+python start-int4-local.py --list          # profile table, and which ones fit now
+python start-int4-local.py --dry-run       # env + exact command, start nothing
+
+# 5. End-to-end smoke without a game client: starts the server, sends frames, reads
+#    the actions back plus per-turn prefill/decode and the nvidia-smi peak.
+python smoke-int4-local.py --model /models/Lumine2-int4 --frame 640x360 --turns 3
 ```
 
-`plan` prints a per-bucket table (embed / lm_head / trunk / mtp / vision) for BF16,
-FP8 and int4, then a verdict against the budget. The FP8 column is what
-`engine.load_weights()` actually keeps resident (embed stays BF16, every dense 2-D
-matrix becomes FP8); the int4 column is the artifact this module writes:
+`WEIGHT_QUANT=int4` also works through the existing `start.sh` / `start.ps1`; the
+environment variables a profile pins are listed in
+[`docs/INT4_LOW_VRAM.zh-CN.md`](../../docs/INT4_LOW_VRAM.zh-CN.md#不用脚本时的等价环境变量).
 
-```
-bucket           BF16        FP8       int4
-embed          1940.0     1940.0      545.6
-lm_head        1940.0      970.0      545.6
-trunk         13198.0     6600.0     3713.4
-mtp             464.0      232.0      130.5
-vision          869.8      437.0      431.1
-weights       18411.8    10179.0     5366.3
+## Measured
 
-KV cache: 16384 B/token, 8192 tokens (fp8) -> 128.0 MiB
-recurrent state (GDN): 24.0 MiB
-activations/graphs/context overhead assumed: 600 MiB
-
-FP8 weights (current engine)   ~  10931.0 MiB  DOES NOT FIT 6141 MiB
-int4 weights (this artifact)   ~   6118.3 MiB  FITS 6141 MiB
-```
-
-Default settings just barely fit; adding `--drop-mtp --embed-host --lm-head-host`
-brings the int4 total to 5280.5 MiB, which also fits 32 K of context.
-
-## Measured on an RTX 4050 Laptop (6141 MiB, 192 GB/s)
-
-`tests/bench_int4_memory.py --max-len 8192 --with-lm-head --with-vision`, desktop
-using ~1.06 GiB of the card:
-
-| Item | MiB |
-|---|---:|
-| trunk, 32 layers | 3711.4 |
-| vision tower, 27 blocks | 404.0 |
-| output head | 545.6 |
-| KV cache, 8192 tokens, FP8 | 128.0 |
-| **peak allocated** | **4805.6** |
-
-| Timing | Value |
-|---|---|
-| decode, one token through the trunk | **35.3 ms** (110 GB/s) |
-| decode, + full output head | +5.5 ms |
-| decode, + grammar shortlist (475 rows) | +0.06 ms |
-| prefill, 880 visual tokens | 1.0-1.4 s (compute bound: 11.3 TFLOPS) |
-| vision tower, 220 merged tokens | 12.3 ms |
-| **one action, 24 tokens** | **≈ 2.4 s** |
-
-Two conclusions:
-
-1. **Memory is solved, latency is not.** With `MTP_ENABLED=0` (113 MiB) and
-   `embed_tokens` on the host (`EMBED_HOST_DTYPE=int4`), the resident set is 4.24 GiB,
-   which leaves room for activations on a 6 GB card. At 32 K context the FP8 KV cache
-   grows to 512 MiB and the recipe stops fitting an 8K-tuned 6 GB card.
-2. **Do not expect real-time play.** The published target is one observation every
-   200 ms on a 24 GB card. 2.4 s per turn is fine for offline datasets, regression
-   runs and prompt work, and it is 30x better than streaming FP8 weights from host
-   memory every step.
+Whole-server numbers (device demand per profile, per-turn timings, the 720p cliff on a
+20-SM card) live in [`docs/INT4_LOW_VRAM.zh-CN.md`](../../docs/INT4_LOW_VRAM.zh-CN.md),
+together with the launcher that picks a profile from free VRAM. What matters for the
+kernels is the tiling record below, which is why the shipped configuration is not the
+first one that worked.
 
 ### What the tiling change bought (keep this record before re-tuning)
 
@@ -237,44 +201,10 @@ bit-exact against a dequantized reference, and that one GEMM through
   artifact's sampled relative L2 per matrix is ≈0.09, and the published Apple 4-bit
   runs produce valid six-slice actions, so the quality bound is empirical.
 
-## Limits worth stating
+## Limits
 
-* **No co-running with a game.** 4.2–4.8 GiB of weights leaves ~1 GiB on a 6 GB card;
-  a game needs more than that. Run the model headless or on another machine.
-* **Windows pinned memory.** `cudaHostGetDevicePointer` works on the native Windows
-  build (`kernels/pinned_embed.py` already relies on it), but the OS caps how much
-  page-locked memory a process may hold. `PinnedHead` copies 1 MiB per step, so it is
-  comfortable; a host-resident 19.3 GB BF16 checkpoint would not be.
-* **KV cache is FP8.** Only the eight full-attention layers have a KV cache
-  (16 KiB/token); the 24 GatedDeltaNet layers keep ≈25 MiB of recurrent state
-  regardless of context length. `KV_CACHE_DTYPE=bf16` doubles KV and is not useful here.
-* **Quality.** 4-bit affine at group 64 is the weakest point of this recipe. If the
-  action quality regresses on real frames, quantize only the MLP (`--no-vision` plus a
-  per-tensor skip list) and keep attention in FP8, at the cost of ~2 GiB.
-
-## 中文摘要
-
-`server/` 内新增了一条**只依赖服务器**的 int4 显存受限路径，与游戏客户端无关：
-
-* `sash/quant_int4.py`：MLX 兼容的仿射 int4（group 64）量化、流式转换整个 checkpoint、
-  以及"装不装得下"的显存账本（`plan` 只读文件头，不需要加载权重）。
-* `sash/kernels/int4_gemm.py`：int4 权重 × BF16 激活的 GEMM（decode/prefill 分块），
-  以及输出头按行 gather。
-* `sash/kernels/pinned_host.py`：把 `embed_tokens` 与 `lm_head` 放在锁页主机内存里零拷贝读取，
-  显存占用为 0。
-* `sash/check_install.py --int4-smoke` 与 `tests/bench_int4_memory.py` 可直接在目标卡上验收。
-
-实测 RTX 4050 Laptop（6141 MiB）：常驻 4805.6 MiB（trunk 3711 / ViT 404 / 输出头 546 /
-8K FP8 KV 128），**装得下**；每 token **35.3 ms**、880 token 预填充 1.0–1.4 s、一次动作约 **2.4 s**（调优前 78–92 ms / 3.6 s）。
-显存问题解决，但**达不到实时**（官方目标是 200 ms/帧），适合离线数据集、回归与调试。
-
-引擎侧接线已完成：`WEIGHT_QUANT=int4` 会让 `load_weights` 走 `_load_weights_int4`
-（`_W4` 句柄 + 与 FP8 相同的 q/k/v、gate/up、in_proj 融合），`engine.fp8w_bf16a_gemm`
-变成三分支 shim（int4 / BF16 稠密 / FP8），于是 eager 解码路径（attention、GDN、MLP、
-MTP、输出头）一份代码跑两种精度；prefill 换成 BF16 激活版（`_layer_prefill_step_int4`
-+ `_act_linear` + BF16 融合 epilogue）。`tests/test_int4_engine.py` 用自建的 2 层小模型
-把加载、`_embed` 和一次真实 GEMM 都验过。
-
-尚未落地：`MTP_ENABLED=0`（没有非投机 T=1 解码循环，产物必须保留 MTP 头，可用
-`MTP_KV_LEN=2048` 把缓存从 470 MiB 压到 59 MiB）、`LM_HEAD_HOST_OFFLOAD`（依赖已被
-强制关闭的语法稀疏头）、`TP_SIZE=2`。这三项仍会在启动时报错，不会静默回退。
+No co-running with a game (4.7 GiB of weights then ~1.2 GiB left on a 6 GB card), not
+realtime (~0.7-2.3 s per action against a 200 ms target), no TP2 sharding, and the
+host-resident output head needs the grammar shortlist the int4 path cannot express.
+Apple Silicon needs an MLX backend that this branch does not include. Details in
+[`docs/INT4_LOW_VRAM.zh-CN.md`](../../docs/INT4_LOW_VRAM.zh-CN.md).

@@ -13,7 +13,10 @@ from sash import config
 
 # Variables owned by CUDA, PyTorch, CUTLASS or the OS rather than this project.
 EXTERNAL = {"CUDA_VISIBLE_DEVICES", "XDG_CACHE_HOME", "TORCH_EXTENSIONS_DIR",
-            "TORCH_CUDA_ARCH_LIST", "CUTE_DSL_ARCH", "CC", "CUDA_PATH", "CUDA_HOME"}
+            "TORCH_CUDA_ARCH_LIST", "CUTE_DSL_ARCH", "CC", "CUDA_PATH", "CUDA_HOME",
+            # Launcher conventions shared with start.sh / start.ps1, not sash settings:
+            # where the int4 artifact lives, and the host/port the scripts default to.
+            "LUMINE_MODEL_DIR", "SERVER_HOST", "PORT"}
 
 
 class ApplyDefaultsTests(unittest.TestCase):

@@ -32,20 +32,10 @@ import urllib.error
 import urllib.request
 
 SERVER = Path(__file__).resolve().parent
-def _venv_python() -> Path:
-    """The interpreter that runs the server: this checkout's venv, else the current one."""
-    inside = Path(sys.executable).resolve()
-    if inside.parent.parent == SERVER or SERVER in inside.parents:
-        return inside
-    for candidate in (".venv/Scripts/python.exe", ".venv-windows/Scripts/python.exe",
-                      ".venv/bin/python", ".venv-windows/bin/python"):
-        path = SERVER / candidate
-        if path.is_file():
-            return path
-    return inside
+sys.path.insert(0, str(SERVER))
+from sash.local_profile import server_python  # noqa: E402
 
-
-PYTHON = _venv_python()
+PYTHON = server_python(SERVER)
 SCREENSHOT = SERVER / "tests" / "test_data" / "screenshots" / "room.png"
 
 
