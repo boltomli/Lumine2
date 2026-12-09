@@ -207,7 +207,8 @@ class Int4EngineLoaderTests(unittest.TestCase):
                     "TP_SIZE": "1", "PYTHONPATH": str(ROOT)})
         env.update(extra_env)
         result = subprocess.run([sys.executable, "-c", _SUBPROCESS], env=env,
-                                capture_output=True, text=True, cwd=str(ROOT))
+                                capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", cwd=str(ROOT))
         self.assertEqual(result.returncode, 0, result.stderr[-3000:])
         line = next(line for line in result.stdout.splitlines() if line.startswith("RESULT "))
         return json.loads(line[len("RESULT "):])

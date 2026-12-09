@@ -608,6 +608,7 @@ class SM90TP2Tests(unittest.TestCase):
             shm.close()
             shm.unlink()
 
+    @unittest.skipUnless(Path("/dev/shm").is_dir(), "Requires POSIX /dev/shm")
     def test_tp2_context_strict_fence_defaults_with_apply_defaults(self):
         import os
         from unittest.mock import MagicMock, patch
@@ -648,6 +649,7 @@ class SM90TP2Tests(unittest.TestCase):
                 finally:
                     ctx_override.close()
 
+    @unittest.skipUnless(Path("/dev/shm").is_dir(), "Requires POSIX /dev/shm")
     def test_tp2_context_shm_cleanup_and_memlock_error_hint(self):
         import gc
         from pathlib import Path as _Path

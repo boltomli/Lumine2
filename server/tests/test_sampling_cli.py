@@ -21,7 +21,7 @@ class EngineReady(Exception):
 
 class SamplingCliTests(unittest.TestCase):
     def run_startup(self, flags, env=None):
-        source = ast.parse((ROOT / 'sash/server.py').read_text())
+        source = ast.parse((ROOT / 'sash/server.py').read_text(encoding="utf-8"))
         main = next(node for node in source.body
                     if isinstance(node, ast.FunctionDef) and node.name == 'main')
 

@@ -1,4 +1,9 @@
-"""Exercise installation failure handling and saved settings without a GPU/downloads."""
+"""Exercise installation failure handling and saved settings without a GPU/downloads.
+
+The install.sh / start.sh / install_rocm.sh scripts are Linux + WSL2 only:
+install.sh requires `uname -s` == Linux, and the POSIX PATH shims below rely on
+a `:`-separated PATH, so these cases are skipped off Linux.
+"""
 import json
 import os
 from pathlib import Path
@@ -11,6 +16,8 @@ import unittest
 SERVER = Path(__file__).resolve().parents[1]
 
 
+@unittest.skipUnless(sys.platform.startswith('linux') and shutil.which('bash'),
+                     'Requires bash on Linux / WSL2')
 class LaunchScriptTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -74,7 +81,8 @@ if os.getenv('FAIL_PIP') and sys.argv[1:3] == ['-m', 'pip']:
         return subprocess.run(['bash', str(self.server / name), *args],
                               env={**self.env, **env}, cwd=self.root,
                               stdin=subprocess.DEVNULL,
-                              text=True, capture_output=True)
+                              text=True, capture_output=True,
+                              encoding="utf-8", errors="replace")
 
     def install(self, *args, **env):
         return self.run_script('install.sh', '--model-path', str(self.model), *args, **env)

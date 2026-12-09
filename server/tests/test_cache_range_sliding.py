@@ -13,7 +13,7 @@ import torch
 from sash.kernels.kv_backend import ContigBF16Backend
 
 
-_TREE = ast.parse((Path(__file__).resolve().parents[1] / "sash" / "engine.py").read_text())
+_TREE = ast.parse((Path(__file__).resolve().parents[1] / "sash" / "engine.py").read_text(encoding="utf-8"))
 _CLASS = next(node for node in _TREE.body
               if isinstance(node, ast.ClassDef) and node.name == "GraphExecutor")
 _NAMES = {"_apply_rope_shift", "_spinback_factors", "_spin_back",

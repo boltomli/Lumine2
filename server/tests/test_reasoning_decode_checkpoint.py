@@ -9,7 +9,7 @@ import torch
 
 def load_executor_methods():
     path = Path(__file__).resolve().parents[1] / "sash" / "engine.py"
-    tree = ast.parse(path.read_text())
+    tree = ast.parse(path.read_text(encoding="utf-8"))
     executor = next(node for node in tree.body
                     if isinstance(node, ast.ClassDef) and node.name == "GraphExecutor")
     names = {"snapshot_decode_start", "restore_decode_start", "prefill", "reset", "_reset_local"}
@@ -32,6 +32,9 @@ Executor = load_executor_methods()
 def make_executor(mtp_seq=3, mtp_capacity=8, device="cpu", layers=2,
                   heads=2, head_dim=3, conv_width=9):
     ex = Executor()
+    # The stripped executor skips __init__, so MTP is enabled explicitly here:
+    # these cases exercise the MTP-on checkpoint path.
+    ex.mtp_enabled = True
     ex.max_len = 32
     ex.mtp_max_len = mtp_capacity
     ex.kv_seq = torch.tensor([7], dtype=torch.int32, device=device)
