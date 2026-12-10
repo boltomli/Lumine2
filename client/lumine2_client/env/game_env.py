@@ -5,6 +5,7 @@ use the foreground window. Capture, window focus and input come from the
 Windows or Linux backend modules.
 """
 
+from contextlib import nullcontext
 import ctypes
 from ctypes import wintypes
 import math
@@ -103,7 +104,7 @@ class ActionTimer:
 
 class GeneralGameEnv(gym.Env):
     def __init__(self, obs_fps=5, action_fps=30, monitor_index=1,
-                 *, stop_event=None, process_name=None, crop_to_window=True):
+                 *, stop_event=None, process_name=None, window_id=None, crop_to_window=True):
         super().__init__()
         if obs_fps <= 0 or action_fps < obs_fps:
             raise ValueError("Expected action_fps >= obs_fps > 0")
@@ -134,6 +135,7 @@ class GeneralGameEnv(gym.Env):
         self.game_hwnd = None
         self.game_pid = None
         self.process_name = process_name
+        self.window_id = window_id
         try:
             desktop.open_input()
             self._init_capture()
@@ -318,7 +320,13 @@ class GeneralGameEnv(gym.Env):
         super().reset(seed=seed)
         self._check_stop()
         self._execute_no_op_action()
-        if self.process_name:
+        if self.window_id is not None:
+            if not desktop.window_exists(self.window_id):
+                raise RuntimeError(f"Window {self.window_id:#x} is not open; select the game window again")
+            self.game_hwnd = self.window_id
+            print(f"Attached to window {self.game_hwnd:#x} ({desktop.window_title(self.game_hwnd)!r})", flush=True)
+            self.refocus_game_window()
+        elif self.process_name:
             self._attach_game()
             self.refocus_game_window()
         else:
@@ -334,7 +342,7 @@ class GeneralGameEnv(gym.Env):
                 self._release_keys({"capslock"})
         self._set_key('shift', False)
         self._set_key('alt', False)
-        if self.process_name:
+        if self.process_name or self.window_id is not None:
             # Discard the terminal frame captured before focusing the game.
             with self.frame_lock:
                 self.frame_buffer = None
@@ -475,6 +483,8 @@ class GeneralGameEnv(gym.Env):
 
     def _set_key(self, key, pressed):
         if key in MOUSE_BUTTON_MAPPING:
+            if pressed:
+                self._confine_pointer()
             result = inputs.set_mouse_button(MOUSE_BUTTON_MAPPING[key], pressed)
         else:
             result = inputs.set_key(key.lower(), pressed)
@@ -491,6 +501,12 @@ class GeneralGameEnv(gym.Env):
         confine = getattr(desktop, "confine_pointer", None)
         if confine is not None and self.game_hwnd:
             confine(self.game_hwnd)
+
+    def _pointer_confinement(self):
+        confinement = getattr(desktop, "pointer_confinement", None)
+        if confinement is not None and self.game_hwnd:
+            return confinement(self.game_hwnd)
+        return nullcontext()
 
     def _execute_one_step(self, action):
         self._check_realtime_input()
@@ -517,7 +533,8 @@ class GeneralGameEnv(gym.Env):
         x, y, wheel = mouse
         self._check_realtime_input()
         if x or y:
-            result = inputs.move_mouse(x, y)
+            with self._pointer_confinement():
+                result = inputs.move_mouse(x, y)
             if result is False or result is None:
                 raise RuntimeError("Input mouse movement failed")
             self._confine_pointer()

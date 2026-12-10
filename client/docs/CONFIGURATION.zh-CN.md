@@ -66,7 +66,7 @@
   </tbody>
 </table>
 
-在 Linux 上，设置 `POINTER_CONFINE=0` 可停止把虚拟指针限制在所选游戏窗口内。
+设置 `POINTER_CONFINE=0` 可关闭在注入输入期间将鼠标指针尽力限制在所选游戏窗口内的保护（Windows 与 Linux 均支持）。
 
 采样参数（temperature、top-p）由服务端配置。服务需要提供所选推理地址及对应的 `/health`、`/reset`，并在 `/health` 中返回上下文与思考配置。[Lumine API](../../server/docs/API.zh-CN.md)
 
@@ -181,6 +181,11 @@
       <td valign="top" style="overflow-wrap: anywhere;">使用 <code>config.json</code>；都没有时手动切回游戏</td>
     </tr>
     <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--window-id</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">要聚焦并控制的已打开游戏窗口的句柄：Windows 上为 HWND，Linux 上为 X11 窗口 ID，可用十进制或 <code>0x</code> 十六进制。供让用户自行选择窗口的启动器使用；此时忽略 <code>config.json</code> 中的 <code>process_<wbr>name</code>。不能与 <code>--process-name</code> 同时使用</td>
+      <td valign="top" style="overflow-wrap: anywhere;">按进程名查找窗口</td>
+    </tr>
+    <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>--start-delay</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">启动后等待多少秒再开始控制游戏</td>
       <td valign="top" style="overflow-wrap: anywhere;"><code>5</code></td>
@@ -224,6 +229,11 @@
       <td valign="top" style="overflow-wrap: anywhere;"><code>--config</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">配置文件路径</td>
       <td valign="top" style="overflow-wrap: anywhere;"><code>client/<wbr></code> 目录的 <code>config.json</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--stop-on-stdin-close</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">标准输入关闭后立即停止并松开所有按键。启动客户端的程序可用这种方式在 Windows 和 Linux 上统一停止客户端；该程序退出时客户端也会停止。需要同时指定 <code>--game</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">关闭</td>
     </tr>
   </tbody>
 </table>
