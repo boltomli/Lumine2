@@ -258,3 +258,6 @@ execution_data/
 # Operating system files
 .DS_Store
 Thumbs.db
+
+# macOS AppleDouble sidecar files (exFAT volumes create them on every write)
+._*
