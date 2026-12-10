@@ -16,18 +16,37 @@ What it reuses from the CUDA server:
 What it cannot reuse: the CUDA engine itself.  The turn runs through
 ``tools.mlx_session``, which keeps one KV cache per session and prefills only
 the new frame.
+
+The puzzle profile -- a decision every five seconds, and a thought on every
+one of them:
+
+    python tools/apple_server.py --model ../models/Lumine2-int4 --port 8081 \\
+        --force-thinking-steps 1 --thinking-budget-tokens 48 \\
+        --window slide --window-turns 6 --max-len 8192 \\
+        --warmup-prompt-file ../client/prompts/games/puzzle_generic_cn.txt \\
+        --warmup-instruction "找出房间里的钥匙。"
+
+``--force-thinking-steps 1`` opens a thought on every turn,
+``--thinking-budget-tokens`` caps how long a thought may run, and the window
+keeps six frames -- the same number the client keeps -- so the context stays
+small enough for an action to fit into five seconds.  The warmup prefills the
+system prompt while the server starts, which takes the slow first prefill
+off the first action.
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import base64
 import copy
 import io
+import json
 import sys
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -46,13 +65,24 @@ from sash.protocol.action_only import (  # noqa: E402
 )
 from sash.protocol.action_validation import validate_action_reply  # noqa: E402
 from sash.protocol.reasoning_history import ReasoningHistory  # noqa: E402
-from sash.special_tokens import THOUGHT_END_ID, THOUGHT_START, THOUGHT_START_ID  # noqa: E402
+from sash.special_tokens import (  # noqa: E402
+    ACTION_START_ID,
+    THOUGHT_END_ID,
+    THOUGHT_START,
+    THOUGHT_START_ID,
+)
 from tools.mlx_session import MLXSession  # noqa: E402
 
 MODEL_NAME = "Lumine2"
 IDLE_RESET_SECS = 10.0
 ACTION_WINDOW_FRAMES = 6
 REASONING_HISTORY_ROUNDS = 15
+
+# Every bit of model work runs on this one thread.  MLX ties an array to the
+# stream it was created on, and a stream belongs to the thread that made it,
+# so a cache built on one thread cannot be read from another.  One worker
+# also means one inference at a time without a second lock.
+INFERENCE = ThreadPoolExecutor(max_workers=1, thread_name_prefix="apple-inference")
 
 
 class State:
@@ -170,6 +200,11 @@ class _ThinkingGate:
     The budget matters for the action rate: a thought is worth a few hundred
     milliseconds per token on an M4, so an unbounded thought would blow the
     per-action budget the game needs.
+
+    The gate also keeps the envelope well formed: the action block may not
+    open inside a thought.  When the model wants to act, the thought is
+    closed first, so a reply is
+    ``<|thought_start|>...<|thought_end|><|action_start|>...``.
     """
 
     def __init__(self, force_start: bool, budget: int):
@@ -186,8 +221,6 @@ class _ThinkingGate:
             if self.force_start:
                 return _only_token(logits, THOUGHT_START_ID)
             return logits
-        if self.budget <= 0:
-            return logits
         last = int(tokens[-1])
         if last == THOUGHT_START_ID:
             self.in_thinking = True
@@ -196,10 +229,17 @@ class _ThinkingGate:
         if last == THOUGHT_END_ID:
             self.in_thinking = False
             return logits
-        if self.in_thinking:
-            self.thought_tokens += 1
-            if self.thought_tokens >= self.budget:
-                return _only_token(logits, THOUGHT_END_ID)
+        if not self.in_thinking:
+            return logits
+        self.thought_tokens += 1
+        if self.budget > 0 and self.thought_tokens >= self.budget:
+            # The budget is spent: the thought has to end here.
+            return _only_token(logits, THOUGHT_END_ID)
+        if int(mx.argmax(logits, axis=-1)) == ACTION_START_ID:
+            # The model is done thinking and wants to act.  Close the thought
+            # first: the action block may not open inside one, and a thought
+            # that is never closed is not a thought the client can read.
+            return _only_token(logits, THOUGHT_END_ID)
         return logits
 
 
@@ -267,7 +307,62 @@ async def lifespan(app: FastAPI):
     STATE.reasoning = ReasoningHistory(history_rounds=args.reasoning_history_rounds)
     print(f"[apple-server] ready on {args.host}:{args.port} "
           f"({'reasoning' if args.reasoning else 'instant'} mode)", flush=True)
+    if args.warmup_prompt_file:
+        INFERENCE.submit(_warmup, args)
     yield
+
+
+def _warmup(args):
+    """Prefill the system prompt before the first request arrives.
+
+    The game's system prompt is around 1100 tokens.  Prefilling them takes
+    the model several seconds, which would land on the first action -- the
+    one action the game waits longest for.  Warming the prefix up in the
+    background moves that cost off the critical path: the first request
+    then only prefills its frame.
+
+    The prompt has to be the one the game client sends, placeholders
+    included; a client that sends something else simply gets a fresh
+    session, exactly as before.
+    """
+    try:
+        system = Path(args.warmup_prompt_file).read_text(encoding="utf-8")
+    except OSError as exc:
+        print(f"[apple-server] warmup failed to read the prompt: {exc}", flush=True)
+        return
+    if "<instruction>" in system:
+        if not args.warmup_instruction:
+            print("[apple-server] warmup skipped: the prompt has an <instruction> "
+                  "placeholder but no --warmup-instruction was given", flush=True)
+            return
+        system = system.replace("<instruction>", args.warmup_instruction)
+    if "<history_rounds>" in system:
+        system = system.replace("<history_rounds>", str(args.reasoning_history_rounds))
+    if "<obs_interval>" in system:
+        system = system.replace("<obs_interval>", "200ms")
+    system = _fill_prompt(system, action_only=False)
+    t0 = time.perf_counter()
+    try:
+        with STATE.session_lock:
+            session = MLXSession(
+                model=STATE.model,
+                processor=STATE.processor,
+                config=STATE.config,
+                system_prompt=system,
+                max_tokens=256,
+                temperature=0.0,
+                max_context=STATE.max_len,
+                window_policy=STATE.window_policy,
+                window_turns=STATE.window_turns,
+            )
+            session.warmup()
+            STATE.session = session
+            STATE.system_prompt = system
+    except Exception as exc:  # a failed warmup must not stop the server
+        print(f"[apple-server] warmup failed: {exc}", flush=True)
+        return
+    print(f"[apple-server] warmup done in {time.perf_counter() - t0:.1f}s "
+          f"({session.live_rows} rows)", flush=True)
 
 
 app = FastAPI(title="Lumine 2 (Apple Silicon / int4)", lifespan=lifespan)
@@ -324,7 +419,13 @@ def models():
 
 
 @app.post("/reset")
-def reset():
+async def reset():
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(INFERENCE, _reset)
+    return {"status": "reset"}
+
+
+def _reset():
     with STATE.session_lock:
         if STATE.session:
             STATE.session.reset()
@@ -332,11 +433,10 @@ def reset():
             STATE.reasoning = ReasoningHistory(history_rounds=STATE.reasoning.history_rounds)
         STATE.system_prompt = None
         STATE.steps_since_thinking = 0
-    return {"status": "reset"}
 
 
 @app.post("/v1/chat/completions")
-def chat_completions(body: dict):
+async def chat_completions(body: dict):
     if not STATE.model:
         raise HTTPException(status_code=503, detail="the model is still loading")
     messages = body.get("messages")
@@ -369,7 +469,10 @@ def chat_completions(body: dict):
     if not STATE.lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Model inference slot is busy")
     try:
-        return _run_turn(system_text, image, text, max_tokens, action_only, include_context)
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            INFERENCE, _run_turn, system_text, image, text, max_tokens, action_only, include_context,
+        )
     finally:
         STATE.lock.release()
 
@@ -460,7 +563,14 @@ def _run_turn(system_text, image, text, max_tokens, action_only, include_context
         **stats.as_dict(),
         "total_ms": round((time.perf_counter() - started) * 1000, 1),
     }
-    return JSONResponse(response)
+    # The CUDA server reports the same numbers in this header, and the game
+    # client reads them (see client/lumine2_client/model/client.py).
+    payload = JSONResponse(response)
+    payload.headers["X-Evaluation-Timing"] = json.dumps(
+        {**stats.as_dict(), "server_total_ms": response["x_timing"]["total_ms"]},
+        separators=(",", ":"),
+    )
+    return payload
 
 
 def body_model():
@@ -478,10 +588,10 @@ def main(argv=None):
                     help="instant mode: actions only")
     ap.add_argument("--reasoning-history-rounds", type=int, default=REASONING_HISTORY_ROUNDS)
     ap.add_argument("--action-window-frames", type=int, default=ACTION_WINDOW_FRAMES)
-    ap.add_argument("--force-thinking-steps", type=int, default=0,
+    ap.add_argument("--force-thinking-steps", type=int, default=1,
                     help="force a thought when the preceding N-1 turns did not "
                          "think; 1 thinks every turn, <= 0 lets the model choose")
-    ap.add_argument("--thinking-budget-tokens", type=int, default=0,
+    ap.add_argument("--thinking-budget-tokens", type=int, default=48,
                     help="cap a thought at this many tokens (0: no cap); the "
                          "per-action time budget is what this protects")
     ap.add_argument("--max-len", type=int, default=8192,
@@ -494,6 +604,13 @@ def main(argv=None):
                          "recurrent state back and prefills the retained turns")
     ap.add_argument("--window-turns", type=int, default=6,
                     help="how many turns the window keeps")
+    ap.add_argument("--warmup-prompt-file", default="",
+                    help="the game client's system prompt template; the server "
+                         "prefills it at startup so the first action is not "
+                         "slower than the ones after it")
+    ap.add_argument("--warmup-instruction", default="",
+                    help="the task instruction the game client sends, for the "
+                         "<instruction> placeholder of the warmup prompt")
     args = ap.parse_args(argv)
 
     import uvicorn

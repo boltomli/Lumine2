@@ -41,6 +41,9 @@ def main():
 
     turns = int(sys.argv[2]) if len(sys.argv) > 2 else 3
     times = []
+    prefill = []
+    decode = []
+    empty_thoughts = 0
     for i in range(turns):
         messages = [{"role": "system", "content": system},
                     {"role": "user", "content": [frame_part("room.png" if i % 2 == 0 else "corridor.png")]}]
@@ -48,16 +51,30 @@ def main():
         reply = client.complete(messages, observation_index=i)
         dt = time.perf_counter() - t0
         times.append(dt)
-        print(f"\nturn {i+1}: {dt:.2f}s")
-        print(f"  reply: {reply}")
-        if client.reasoning_history:
-            ctx = client.last_reasoning_context
-            print(f"  ctx  : {None if ctx is None else {k: v for k, v in ctx.items() if k != 'history'}}")
+        timing = client.last_request_timing or {}
+        server = timing.get("server_timing") or {}
+        if server.get("prefill_s") is not None:
+            prefill.append(server["prefill_s"])
+            decode.append(server.get("decode_s", 0.0))
+        head = reply.split("<|action_start|>")[0]
+        thought = head.replace("<|thought_start|>", "").replace("<|thought_end|>", "").strip()
+        closed = "<|thought_end|>" in head
+        if not thought:
+            empty_thoughts += 1
+        print(f"\nturn {i+1}: {dt:.2f}s  prefill {server.get('prefill_s', 0):.2f}s  "
+              f"decode {server.get('decode_s', 0):.2f}s  gen {server.get('generated_tokens', 0)}  "
+              f"live_rows {server.get('live_rows', 0)}  evicted {server.get('evicted_rows', 0)}")
+        print(f"  thought({len(thought)} chars, closed={closed}): {thought[:60]}")
+        print(f"  reply: {reply[:160]}")
     print("\nall client round-trips OK")
     if len(times) > 1:
         steady = sorted(times[1:])
         print(f"latency: first {times[0]:.2f}s, steady median {steady[len(steady) // 2]:.2f}s, "
               f"max {max(steady):.2f}s")
+    if prefill:
+        print(f"prefill median {sorted(prefill)[len(prefill) // 2]:.2f}s, "
+              f"decode median {sorted(decode)[len(decode) // 2]:.2f}s")
+    print(f"empty thoughts: {empty_thoughts}/{turns}")
     return 0
 
 
