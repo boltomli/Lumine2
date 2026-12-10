@@ -39,18 +39,25 @@ def main():
     system = (ROOT / "client/prompts/games/puzzle_generic_cn.txt").read_text(encoding="utf-8")
     system = system.replace("<obs_interval>", "200ms").replace("<instruction>", "找出房间里的钥匙。")
 
-    for i in range(3):
+    turns = int(sys.argv[2]) if len(sys.argv) > 2 else 3
+    times = []
+    for i in range(turns):
         messages = [{"role": "system", "content": system},
                     {"role": "user", "content": [frame_part("room.png" if i % 2 == 0 else "corridor.png")]}]
         t0 = time.perf_counter()
         reply = client.complete(messages, observation_index=i)
         dt = time.perf_counter() - t0
+        times.append(dt)
         print(f"\nturn {i+1}: {dt:.2f}s")
         print(f"  reply: {reply}")
         if client.reasoning_history:
             ctx = client.last_reasoning_context
             print(f"  ctx  : {None if ctx is None else {k: v for k, v in ctx.items() if k != 'history'}}")
     print("\nall client round-trips OK")
+    if len(times) > 1:
+        steady = sorted(times[1:])
+        print(f"latency: first {times[0]:.2f}s, steady median {steady[len(steady) // 2]:.2f}s, "
+              f"max {max(steady):.2f}s")
     return 0
 
 

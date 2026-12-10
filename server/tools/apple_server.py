@@ -46,6 +46,7 @@ from sash.protocol.action_only import (  # noqa: E402
 )
 from sash.protocol.action_validation import validate_action_reply  # noqa: E402
 from sash.protocol.reasoning_history import ReasoningHistory  # noqa: E402
+from sash.special_tokens import THOUGHT_END_ID, THOUGHT_START, THOUGHT_START_ID  # noqa: E402
 from tools.mlx_session import MLXSession  # noqa: E402
 
 MODEL_NAME = "Lumine2"
@@ -67,6 +68,8 @@ class State:
     # Server-owned policy, mirrored by the CUDA server's startup flags.
     reasoning_mode = True
     force_thinking_steps = 0
+    steps_since_thinking = 0
+    thinking_budget_tokens = 0
     action_window_frames = ACTION_WINDOW_FRAMES
     reasoning_history_rounds = REASONING_HISTORY_ROUNDS
     max_len = 24_000
@@ -148,6 +151,73 @@ def _action_only_processor():
     return _mask
 
 
+def _only_token(logits, token_id):
+    """Hard-select one token and mask the rest out."""
+    out = mx.full(logits.shape, ZERO_MASS_LOGIT, dtype=logits.dtype)
+    out[:, token_id] = 0.0
+    return out
+
+
+class _ThinkingGate:
+    """Force the opening token and cap the thought length.
+
+    The CUDA server does both inside its captured graph: ``force_thinking``
+    hard-selects <|thought_start|> as the first token of a turn, and the
+    thinking budget closes the thought once it has used up its tokens, so a
+    turn cannot outgrow its time budget.  The MLX path gets the same effect
+    from the logits processors, which see every generated token.
+
+    The budget matters for the action rate: a thought is worth a few hundred
+    milliseconds per token on an M4, so an unbounded thought would blow the
+    per-action budget the game needs.
+    """
+
+    def __init__(self, force_start: bool, budget: int):
+        self.force_start = force_start
+        self.budget = int(budget)
+        self.step = 0
+        self.in_thinking = False
+        self.thought_tokens = 0
+
+    def __call__(self, tokens, logits):
+        step = self.step
+        self.step += 1
+        if step == 0:
+            if self.force_start:
+                return _only_token(logits, THOUGHT_START_ID)
+            return logits
+        if self.budget <= 0:
+            return logits
+        last = int(tokens[-1])
+        if last == THOUGHT_START_ID:
+            self.in_thinking = True
+            self.thought_tokens = 0
+            return logits
+        if last == THOUGHT_END_ID:
+            self.in_thinking = False
+            return logits
+        if self.in_thinking:
+            self.thought_tokens += 1
+            if self.thought_tokens >= self.budget:
+                return _only_token(logits, THOUGHT_END_ID)
+        return logits
+
+
+def _should_force_thinking():
+    """Force turn N when the preceding N-1 turns did not start thinking."""
+    return (
+        STATE.force_thinking_steps > 0
+        and STATE.steps_since_thinking >= STATE.force_thinking_steps - 1
+    )
+
+
+def _record_thinking_result(started_thinking: bool):
+    if started_thinking:
+        STATE.steps_since_thinking = 0
+    else:
+        STATE.steps_since_thinking += 1
+
+
 def _sanitize_history(history):
     """Strip raw image payloads down to image_ref placeholders."""
     out = []
@@ -187,6 +257,8 @@ async def lifespan(app: FastAPI):
     STATE.processor = load_processor(Path(args.model))
     STATE.reasoning_mode = args.reasoning
     STATE.force_thinking_steps = args.force_thinking_steps
+    STATE.thinking_budget_tokens = args.thinking_budget_tokens
+    STATE.steps_since_thinking = 0
     STATE.action_window_frames = args.action_window_frames
     STATE.reasoning_history_rounds = args.reasoning_history_rounds
     STATE.max_len = args.max_len
@@ -218,6 +290,7 @@ def health():
         # The mode is server-owned; the client reads it from here.
         "reasoning": STATE.reasoning_mode,
         "force_thinking_steps": STATE.force_thinking_steps,
+        "thinking_budget_tokens": STATE.thinking_budget_tokens,
         "action_window_frames": STATE.action_window_frames,
         "max_len": STATE.max_len,
         "reasoning_history_rounds": STATE.reasoning.history_rounds if STATE.reasoning else 0,
@@ -258,6 +331,7 @@ def reset():
         if STATE.reasoning:
             STATE.reasoning = ReasoningHistory(history_rounds=STATE.reasoning.history_rounds)
         STATE.system_prompt = None
+        STATE.steps_since_thinking = 0
     return {"status": "reset"}
 
 
@@ -323,7 +397,15 @@ def _run_turn(system_text, image, text, max_tokens, action_only, include_context
             )
         session = STATE.session
 
-    processors = [_action_only_processor()] if action_only else None
+    processors = []
+    if action_only:
+        # The instant mode never thinks, so the thought markers are masked out.
+        processors.append(_action_only_processor())
+    else:
+        processors.append(_ThinkingGate(
+            force_start=_should_force_thinking(),
+            budget=STATE.thinking_budget_tokens,
+        ))
     reply, stats = session.turn(
         image_path=image,
         text=text,
@@ -331,6 +413,7 @@ def _run_turn(system_text, image, text, max_tokens, action_only, include_context
         logits_processors=processors,
     )
     reply = reply.strip()
+    _record_thinking_result(reply.startswith(THOUGHT_START))
 
     # Validate the envelope the client is about to parse.
     try:
@@ -395,15 +478,22 @@ def main(argv=None):
                     help="instant mode: actions only")
     ap.add_argument("--reasoning-history-rounds", type=int, default=REASONING_HISTORY_ROUNDS)
     ap.add_argument("--action-window-frames", type=int, default=ACTION_WINDOW_FRAMES)
-    ap.add_argument("--force-thinking-steps", type=int, default=0)
-    ap.add_argument("--max-len", type=int, default=24_000)
-    ap.add_argument("--window", default="rebuild", choices=["none", "slide", "rebuild"],
-                    help="what happens when the context outgrows --max-len: "
+    ap.add_argument("--force-thinking-steps", type=int, default=0,
+                    help="force a thought when the preceding N-1 turns did not "
+                         "think; 1 thinks every turn, <= 0 lets the model choose")
+    ap.add_argument("--thinking-budget-tokens", type=int, default=0,
+                    help="cap a thought at this many tokens (0: no cap); the "
+                         "per-action time budget is what this protects")
+    ap.add_argument("--max-len", type=int, default=8192,
+                    help="the KV capacity in tokens; the game's action window "
+                         "(6 frames) plus the reasoning history fit well inside it")
+    ap.add_argument("--window", default="slide", choices=["none", "slide", "rebuild"],
+                    help="what happens when the window outgrows --window-turns: "
                          "none resets the session, slide drops the oldest turns' "
                          "KV rows and keeps the recurrent state, rebuild rolls the "
                          "recurrent state back and prefills the retained turns")
     ap.add_argument("--window-turns", type=int, default=6,
-                    help="how many turns the rebuild policy keeps")
+                    help="how many turns the window keeps")
     args = ap.parse_args(argv)
 
     import uvicorn
