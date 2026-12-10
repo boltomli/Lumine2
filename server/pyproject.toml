@@ -9,10 +9,15 @@ description = "SASH: real-time serving engine for Qwen3.5 action/reasoning model
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-requires-python = ">=3.13"
-# Validated on SM120 (RTX 5090) with CUDA 13.0. Install a CUDA build of torch and
-# torchvision first. On Linux, flash-attn and causal-conv1d compile against it, so
-# install with `pip install --no-build-isolation -e .` (see docs/INSTALL.md).
+# Python 3.13 is the documented and tested version (see docs/INSTALL.md).
+# The upper bound is a hard requirement, not a preference: cuda-bindings==13.3.1
+# ships cp313/cp314 wheels only, so an open range makes `uv sync` provision
+# CPython 3.15 and then fail with "no wheel for the current platform".
+requires-python = ">=3.13,<3.15"
+# Validated on SM120 (RTX 5090) with CUDA 13.0. `uv sync` resolves torch and
+# torchvision from the CUDA 13.0 index below; with pip, install that build first
+# (see docs/INSTALL.md). On Linux, flash-attn and causal-conv1d compile against it,
+# so install with `pip install --no-build-isolation -e .`.
 # On native Windows, portable Triton/SDPA fallbacks + CuTeDSL SM120 FMHA are used
 # directly from official PyPI wheels without requiring flash-attn or causal-conv1d.
 # Hopper's FA3 (flash_attn_3) is not on PyPI and is installed separately.
@@ -41,6 +46,19 @@ dependencies = [
     "einops==0.8.2",
     "orjson==3.11.9",
 ]
+
+# `uv sync` must land on the CUDA 13.0 build of PyTorch -- the same one
+# docs/INSTALL.md installs with `--index-url .../whl/cu130`.  Plain PyPI ships
+# only the CPU build for Windows, which cannot serve the model on a GPU.
+# The index is explicit, so every other dependency still comes from PyPI.
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu130" }
+torchvision = { index = "pytorch-cu130" }
 
 [tool.setuptools.packages.find]
 include = ["sash*"]
