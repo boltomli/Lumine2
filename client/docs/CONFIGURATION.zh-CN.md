@@ -127,7 +127,9 @@
 }
 ```
 
-交接按键（`default_handoff_release_keys` / `handoff_release_keys`）：一批动作执行完、下一批还在推理时，这些按键会立即松开（一般填移动键，避免角色继续走）；其他仍按住的按键最多再保持 100 ms，等下一批接手。下一批已经推理好时，不会提前松开任何按键。按键名与模型动作协议相同（见 `lumine2_client/model/action_protocol.py` 的 `FORMAT_MAPPING`，不区分大小写），例如 `Up`、`Shift`、`Space`、`LB`。
+交接按键（`default_handoff_release_keys` / `handoff_release_keys`）：一批动作执行完、下一批还在推理时，这些按键会立即松开（一般填移动键，避免角色继续走）；其他仍按住的按键最多再保持 100 ms，等下一批接手。按键名与模型动作协议相同（见 `lumine2_client/model/action_protocol.py` 的 `FORMAT_MAPPING`，不区分大小写），例如 `Up`、`Shift`、`Space`、`LB`。
+
+交接时能否保持按键，取决于采样顺序：`--capture-order after-action`（reasoning 模式默认）下交接点上还没有下一批在推理，移动键会在每批结束时松开，角色因此会在每批之间短暂停住，这换取的是模型每一步都能看到自己上一批动作的结果；`before-action`（instant 模式默认）下下一批已经在推理中，模型回复够快时移动键可以继续保持。
 
 配置项名写错、类型不对或按键名不支持时，启动时会直接报错。
 
@@ -146,6 +148,8 @@
 续接只保持最后两片动作都包含且仍按住的移动键。其他输入遵循模型时序。收到停止指令、失去焦点、超时、请求失败或收到不兼容的回复时会松键。带内联思考的回复不参与动作延迟估计，收到后松开续接的移动键。
 
 比较不同模式时，用 `action_slices_finished_monotonic` 或 `action_slices_duration_ms` 统计模型六片动作的执行时间。`action_overrun_ms` 也按六片动作计算。`action_finished_monotonic` 标记包含交接在内的工作线程返回时间。自适应续接时长和结束原因记录在 `action_continuity` 中。
+
+自适应续接需要交接点上“下一批已经在推理中”。`--capture-order after-action` 下交接点上还没有下一批在推理，续接不会触发，日志里会记录原因（`no_pending_inference`）；`before-action` 下下一批已经在推理中，续接可以正常生效。
 
 <a id="command-line"></a>
 
@@ -221,6 +225,31 @@
       <td valign="top" style="overflow-wrap: anywhere;"><code>0</code></td>
     </tr>
     <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--capture-<wbr>order</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">截帧时机：<code>after-action</code> 在上一批动作执行完后截帧，模型每一步都能看到自己动作的结果，代价是每步多约 200ms；<code>before-action</code> 在动作执行前截帧，推理与动作并行，步长更短但画面比动作晚一步；<code>auto</code> 让 reasoning 用前者、instant 用后者</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>auto</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--stall-<wbr>streak</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">连续多少步“画面没变 + 完全没有输入”判定为空转，并在下一次请求里提醒模型换策略；<code>0</code> 表示关闭该保护</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>3</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--stall-<wbr>frame-<wbr>delta</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">帧差小于该值就算“画面没有变化”（0 到 1 之间，越小越严格）</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>0.002</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--stall-<wbr>resets</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">空转时最多清空模型历史与 KV cache 后重新开始的次数</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>3</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--action-<wbr>settle-ms</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">动作结束后最多等待多少毫秒，等一帧“在该动作之后截取”的画面；<code>0</code> 表示不等</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>200</code></td>
+    </tr>
+    <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>--execution-data-path</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">JSONL 日志路径</td>
       <td valign="top" style="overflow-wrap: anywhere;"><code>execution_<wbr>data/<wbr>general_<wbr>game_<wbr>async_<wbr>&lt;时间&gt;.jsonl</code></td>
@@ -237,6 +266,22 @@
     </tr>
   </tbody>
 </table>
+
+<a id="cadence"></a>
+
+### 采样节奏与防呆
+
+客户端按 **上一批动作执行完 → 截帧 → 推理 → 执行动作** 的顺序推进。截到的这一帧一定包含上一批动作的结果，模型不会读到“自己的动作还没生效”的画面。
+
+instant 模式默认走另一套顺序：**截帧 → 推理与动作并行**。它的单步只有零点几秒到一秒，多出来的 200ms 占比明显，所以默认让推理与动作重叠：步长少约 200ms，代价是画面比动作晚一步。reasoning 模式的单步以秒计，这 200ms 可以忽略，因此默认取“动作之后截帧”。两种模式都用 `--capture-order` 强制切换。防呆检测在两种模式下都生效。
+
+- **采样时刻**：截图本身要花时间，节拍不能因此累积漂移。`--step-interval` 以截帧时刻为基准落在固定网格上，只要一轮推理塞得进间隔，实际周期就等于设定值。
+- **动作时长**：一批 6 个时间片结束在同一个批次网格上，调度抖动不会逐片累积，`action_overrun_ms` 接近 0。
+- **帧间等待**：客户端会等一帧“在上一批动作之后截取”的画面（最多 `--action-settle-ms` 毫秒），避免模型读到动作之前的画面。
+
+**防呆**：当模型连续 `--stall-streak` 步既没有点击、按键或鼠标移动，画面也没有变化（帧差小于 `--stall-frame-delta`）时，客户端判定它在空转，并在**下一次请求**的 user 消息里附上一段提醒（system prompt 不变，服务端不会冷启动）。提醒之后仍然连续空转达到两倍阈值时，客户端会清空模型历史与 KV cache 后重新开始，最多重置 `--stall-resets` 次。
+
+执行日志里有对应字段：`frame_delta`（相邻两帧的差异）、`capture_interval_ms`（实际采样间隔）、`action_is_noop`、`stall_streak`、`stall_note`。
 
 截图截的是整块显示器，不是单个窗口；多块屏幕时用 `--monitor-index` 选游戏所在的那块（编号顺序由 Windows 决定，通常 1 是主显示器）。在 Linux 上，Wayland 会话在屏幕共享对话框中选择显示器，`--monitor-index` 不起作用；X11 会话中主显示器编号为 1。
 
@@ -285,8 +330,10 @@ Adaptive Thinking：需要重新规划时输出思考与动作，其他帧只输
 - `prompts/games/<游戏>.txt` 是两种模式共用的部分（模式说明、输出格式、按键和玩法），写到 `**运行模式**`（英文模板为 `**Operating Mode**`）之前为止。内置提示词采用 `<game>_cn.txt` / `<game>_en.txt` 命名（如 `cyberpunk_2077_cn.txt`、`genshin_impact_en.txt`、`spider_man_2_cn.txt`）。
 - `prompts/modes/<模式>.txt` 是对应模式的结尾（运行模式、目标，以及 Adaptive Thinking / `reasoning` 模式的历史思考说明）。文件名以 `_en` 结尾时自动匹配英文结尾 `<模式>.en.txt`。
 
-拼接后替换占位符：`<instruction>` 替换为任务目标，`<history_rounds>` 替换为服务端返回的 `reasoning_history_rounds`，`<obs_interval>` 替换为本次运行的真实采样间隔（默认 `200ms`，`--step-interval 5` 时为 `5s`）。
+拼接后替换占位符：`<instruction>` 替换为任务目标，`<history_rounds>` 替换为服务端返回的 `reasoning_history_rounds`，`<obs_interval>` 替换为本次运行的真实采样间隔（默认是“一次模型回复的耗时”，`--step-interval 5` 时是 `5 秒`）。
 
-未写 `<obs_interval>` 的提示词保持原文；使用 `--step-interval` 时，客户端会在系统提示词末尾追加一段“本次运行的观察节奏”说明，告诉模型两帧之间游戏仍在推进，不要把画面当成静止。
+未写 `<obs_interval>` 的提示词保持原文；客户端始终会在系统提示词末尾追加一段“本次运行的观察节奏”说明，告诉模型两帧之间游戏仍在推进，不要把画面当成静止，也不要把“再看一帧”当成廉价的等待。默认节奏下这一段尤其重要：模型拿到的是“上一轮回复之后才截取”的画面，真实间隔是秒级，而不是协议里的 200ms。
+
+`prompts/modes/<模式>.txt` 里还有一段两种模式通用的**防呆规则**：画面连续不变时不要空等，每一步都要给出真实的键鼠输入。
 
 **新增与自定义提示词：** 仓库自带 `puzzle_generic_cn.txt` / `puzzle_generic_en.txt` 两套通用解谜游戏模板（含通用键位表与解谜策略），复制后按你的游戏改写“当前进行的游戏”和“当前游戏的基础按键介绍”两节即可。新增其他游戏时，同样复制 `prompts/games/` 中已有的文件为 `prompts/games/<game>_cn.txt`（或 `_en.txt`），修改按键与玩法部分即可。推荐使 system prompt 的语言与游戏内使用的语言保持一致。你也可以自由添加或修改任意游戏的 system prompt，例如补充游戏背景知识、机制说明、注意事项或游玩策略，来引导模型行为并进一步提升其能力。

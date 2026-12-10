@@ -40,6 +40,30 @@ def parse_args(argv=None):
                         help="Capture one frame and request one action every N seconds; "
                              "0 keeps the default pace (act as soon as the server replies). "
                              "Use 5 for a deliberate, puzzle-style agent.")
+    parser.add_argument("--capture-order", choices=("auto", "after-action", "before-action"),
+                        default="auto",
+                        help="When the next frame is captured. 'after-action' takes it once the "
+                             "previous action has run, so the model always sees the result of its "
+                             "own action, at the cost of about 200 ms per step. 'before-action' "
+                             "takes it before the action runs, so the inference overlaps the "
+                             "action: the step is shorter, but the picture lags one step. "
+                             "'auto' uses 'after-action' for reasoning mode and 'before-action' "
+                             "for instant mode (default: %(default)s)")
+    parser.add_argument("--stall-streak", type=int, default=3,
+                        help="Consecutive idle steps (no input at all and an unchanged frame) "
+                             "that trigger the anti-stall reminder in the next request; "
+                             "0 disables the guard (default: %(default)s)")
+    parser.add_argument("--stall-frame-delta", type=float, default=0.002,
+                        help="Frame change below which the screen counts as unchanged, "
+                             "0..1 (default: %(default)s)")
+    parser.add_argument("--stall-resets", type=int, default=3,
+                        help="How often a stalled agent may have its model history cleared "
+                             "before the client stops resetting it (default: %(default)s)")
+    parser.add_argument("--action-settle-ms", type=float, default=200,
+                        help="How long the client waits for a frame that was captured after "
+                             "the last action, so the model never reads the screen from "
+                             "before its own action; 0 disables the wait "
+                             "(default: %(default)s)")
     parser.add_argument("--no-crop-window", action="store_true",
                         help="Capture the full monitor instead of cropping to the focused game window")
     parser.add_argument("--user-mouse-pause-ms", type=float, default=0.0,
@@ -79,6 +103,14 @@ def parse_args(argv=None):
         parser.error("--user-mouse-pause-ms must be finite and >= 0")
     if not 0 <= args.step_interval < float("inf"):
         parser.error("--step-interval must be finite and >= 0")
+    if args.stall_streak < 0:
+        parser.error("--stall-streak must be >= 0")
+    if not 0 < args.stall_frame_delta <= 1:
+        parser.error("--stall-frame-delta must be > 0 and <= 1")
+    if args.stall_resets < 0:
+        parser.error("--stall-resets must be >= 0")
+    if not 0 <= args.action_settle_ms < float("inf"):
+        parser.error("--action-settle-ms must be finite and >= 0")
     if args.monitor_index < 1 or args.max_steps < 0:
         parser.error("--monitor-index must be >= 1 and --max-steps must be >= 0")
     args.frame_size = args.frame_size or os.environ.get("LUMINE_FRAME_SIZE") or DEFAULT_FRAME_SIZE
@@ -174,15 +206,30 @@ def load_prompt(game, mode):
     return body + "\n\n" + ending
 
 
-def sample_interval_text(step_interval):
+OBS_INTERVAL_IDLE_CN = "一次模型回复的耗时"
+OBS_INTERVAL_IDLE_EN = "one model reply"
+
+
+def sample_interval_text(step_interval, language="zh"):
     """How the sampling interval is written in the system prompt.
 
-    The protocol's nominal interval is 200 ms; a paced run tells the model the real
-    one, so it does not assume the screen is frozen between two frames.
+    A paced run states its exact interval. An unpaced run takes one frame per
+    model reply, so the prompt says that instead of the protocol's nominal
+    200 ms, which no longer describes what the model receives. Telling the
+    model the real interval keeps it from reading a long gap as a frozen
+    screen and waiting for the next frame.
     """
     if not step_interval or step_interval <= 0:
-        return "200ms"
-    return f"{step_interval:g}s"
+        return OBS_INTERVAL_IDLE_CN if language == "zh" else OBS_INTERVAL_IDLE_EN
+    return f"{step_interval:g}秒" if language == "zh" else f"{step_interval:g} seconds"
+
+
+def cadence_summary(step_interval, language="zh"):
+    """One console line describing the sampling cadence of this run."""
+    if not step_interval or step_interval <= 0:
+        return "one frame per model reply (the game keeps running between two frames)"
+    return (f"one frame every {sample_interval_text(step_interval, language)} "
+            "(the game keeps running between two frames)")
 
 
 CADENCE_NOTE_EN = (
@@ -196,14 +243,31 @@ CADENCE_NOTE_CN = (
     "（6 个 33ms 时间片）。两帧之间游戏仍在推进：敌人、NPC、机关都可能已经移动或触发。"
     "请只根据当前画面判断局势，不要假设画面是连续的。"
 )
+CADENCE_IDLE_NOTE_EN = (
+    "[Runtime cadence] Frames are not sampled continuously: one frame is taken after each "
+    "model reply, so consecutive frames are one model reply apart (usually seconds, up to "
+    "tens of seconds). The game keeps running between two frames: enemies, NPCs and "
+    "mechanisms may have moved or triggered. Judge the situation from the current frame "
+    "only, and do not treat waiting for one more frame as a cheap wait."
+)
+CADENCE_IDLE_NOTE_CN = (
+    "【本次运行的观察节奏】画面并不是连续采样：每一帧都在上一轮模型推理结束后才截取，"
+    "因此相邻两帧之间相隔一次模型回复（通常是数秒，最多几十秒）。"
+    "两帧之间游戏仍在推进：敌人、NPC、机关都可能已经移动或触发。"
+    "请只根据当前画面判断局势，不要把“再看一帧”当成廉价的等待。"
+)
 
 
 def cadence_note(step_interval, language="zh"):
-    """Extra system prompt lines describing a paced run, or an empty string."""
+    """Extra system prompt lines describing the sampling cadence of this run.
+
+    Both paced and unpaced runs get a note: an unpaced run is the one whose
+    real interval differs most from the protocol's nominal 200 ms.
+    """
     if not step_interval or step_interval <= 0:
-        return ""
+        return CADENCE_IDLE_NOTE_CN if language == "zh" else CADENCE_IDLE_NOTE_EN
     template = CADENCE_NOTE_CN if language == "zh" else CADENCE_NOTE_EN
-    return template.format(interval=sample_interval_text(step_interval))
+    return template.format(interval=sample_interval_text(step_interval, language))
 
 
 def build_system_prompt(template, instruction, history_rounds=None, obs_interval=None):
@@ -249,12 +313,12 @@ def run_evaluation(run_loop, argv=None):
             prompt = load_prompt(args.game, client.mode)
             system_prompt = build_system_prompt(
                 prompt, args.instruction, server_config.get("reasoning_history_rounds"),
-                obs_interval=sample_interval_text(args.step_interval))
+                obs_interval=sample_interval_text(args.step_interval, prompt_language(args.game)))
             note = cadence_note(args.step_interval, prompt_language(args.game))
             if note:
                 system_prompt += "\n\n" + note
-                print(f"Cadence: one action every {args.step_interval:g}s "
-                      f"(frames sampled at {sample_interval_text(args.step_interval)}).", flush=True)
+                print(f"Cadence: {cadence_summary(args.step_interval, prompt_language(args.game))}.",
+                      flush=True)
             model = InterruptibleModel(client, stop)
             # Reset before the countdown so server setup cannot consume switch time.
             model.reset()

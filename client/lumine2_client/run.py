@@ -6,7 +6,10 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import time
 
 from lumine2_client.step_log import StepLogger
-from lumine2_client.cli import run_evaluation
+from lumine2_client.cli import prompt_language, run_evaluation
+from lumine2_client.stall_guard import (DEFAULT_FRAME_DELTA, DEFAULT_MAX_RESETS,
+                                        DEFAULT_STREAK, StallGuard, frame_delta,
+                                        frame_signature, is_no_op)
 
 
 RETRY_BACKOFF_SECONDS = 0.25
@@ -115,6 +118,30 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
     # is captured when its slot opens rather than earlier.
     step_interval = max(0.0, float(getattr(args, "step_interval", 0.0)))
     next_capture_at = 0.0
+    # The capture grid, the settle window that keeps a frame from showing the
+    # screen before the action that just ran, and the stall counter.
+    previous_signature = None
+    last_capture_at = None
+    last_action_finished_at_unix = None
+    settle_seconds = max(0.0, float(getattr(args, "action_settle_ms", 0.0)) / 1000.0)
+    stall_guard = StallGuard(
+        streak=int(getattr(args, "stall_streak", DEFAULT_STREAK)),
+        frame_delta=float(getattr(args, "stall_frame_delta", DEFAULT_FRAME_DELTA)),
+        language=prompt_language(getattr(args, "game", None) or ""),
+        max_resets=max(0, int(getattr(args, "stall_resets", DEFAULT_MAX_RESETS))),
+    )
+    # The frame is normally taken after the action ran, so the model sees
+    # what its own action changed. Instant mode can keep the older order,
+    # where the frame is taken before the action runs: the inference then
+    # overlaps the action instead of following it, which makes a step about
+    # 200 ms shorter at the price of a picture that is one step older. A paced
+    # run always takes the frame after the action, so it keeps the newer
+    # order either way.
+    capture_order = str(getattr(args, "capture_order", "auto")).lower()
+    legacy_capture = (not step_interval
+                      and (capture_order == "before-action"
+                           or (capture_order == "auto"
+                               and getattr(model_client, "mode", None) == "instant")))
     settings = getattr(args, "action_continuity", ContinuitySettings())
     continuity = ActionContinuity(settings, args.action_profile) if settings.mode == "adaptive" else None
     latency = LatencyEstimate() if continuity is not None else None
@@ -146,26 +173,61 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
             logger.submit(record, record["observation_index"] + 1, action_index)
             records.popleft()
 
+    def capture_frame():
+        """Take a frame that shows what the last action changed.
+
+        The capture pipeline keeps running, so the newest frame is normally
+        newer than the action that just finished. When it is not, the screen
+        still shows the old picture and the model would read a stale frame.
+        """
+        deadline = time.monotonic() + settle_seconds
+        while True:
+            obs, metadata = game.observe()
+            read_at = time.monotonic()
+            age = metadata.get("observation_age_ms")
+            captured_at = (read_at - age / 1000.0
+                           if isinstance(age, (int, float)) and not isinstance(age, bool)
+                           else read_at)
+            captured_at_unix = metadata.get("observation_captured_at_unix")
+            if (captured_at_unix is None or last_action_finished_at_unix is None
+                    or captured_at_unix >= last_action_finished_at_unix
+                    or time.monotonic() >= deadline):
+                return obs, metadata, captured_at
+            game._wait(0.02)
+
     def submit_observation():
         nonlocal requests, requested_at, next_capture_at
+        nonlocal previous_signature, last_capture_at
         game._check_stop()
-        obs, metadata = game.observe()
+        obs, metadata, captured_at = capture_frame()
+        signature = frame_signature(obs)
+        delta = frame_delta(previous_signature, signature)
+        previous_signature = signature
         if step_interval:
-            # The next capture opens one interval after this one.
-            next_capture_at = time.monotonic() + step_interval
+            # Keep the capture on an absolute grid. The next slot opens one
+            # interval after this frame was taken, not after this call
+            # returns, so the capture cost never accumulates into the cadence.
+            next_capture_at = (captured_at + step_interval if next_capture_at <= 0
+                               else max(next_capture_at, captured_at) + step_interval)
         if continuity is not None:
             requested_at = time.monotonic()
         observations[requests] = dict(metadata, request_queued_at_unix=time.time(),
-                                     instruction=instruction, step_interval_s=step_interval)
+                                     instruction=instruction, step_interval_s=step_interval,
+                                     frame_delta=delta,
+                                     capture_interval_ms=(None if last_capture_at is None
+                                                         else (captured_at - last_capture_at) * 1000))
+        last_capture_at = captured_at
+        note = stall_guard.take_note()
         future = inference_executor.submit(
             infer_action, model_client, obs,
             instruction, {"role": "system", "content": system_prompt},
-            requests, process_frame, parse_output,
+            requests, process_frame, parse_output, note,
         )
         requests += 1
         return future
 
     def collect_action():
+        nonlocal last_action_finished_at_unix
         try:
             executing.result()
         except BaseException as exc:
@@ -174,6 +236,10 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
             raise
         finally:
             active_record.update(active_timing)
+            if "action_finished_at_unix" in active_timing:
+                # The next frame has to be taken after this moment, otherwise it
+                # still shows the screen the action was meant to change.
+                last_action_finished_at_unix = active_timing["action_finished_at_unix"]
             if "action_started_monotonic" in active_timing:
                 active_record["action_started_elapsed_ms"] = (active_timing["action_started_monotonic"] - started) * 1000
             if "action_slices_finished_monotonic" in active_timing:
@@ -186,6 +252,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
                              action_completed_elapsed_ms=active_record["action_finished_elapsed_ms"])
 
     def collect_response(future):
+        nonlocal recovery_record
         thought, action, record = future.result()
         received_at = record.get("response_received_monotonic")
         if received_at is None:
@@ -194,12 +261,39 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
         if latency is not None and action and "error" not in record:
             latency.observe(record.get("inference_latency_ms", 0.0) / 1000,
                             reasoning_emitted=record.get("reasoning_emitted", False))
+        if "error" not in record and action:
+            # An empty action batch on an unchanged screen is the model waiting
+            # for something that never happens. The server accepts that reply,
+            # so the client has to count it and break the loop.
+            no_op = is_no_op(action)
+            stall = stall_guard.observe(record.get("frame_delta"), no_op)
+            record["action_is_noop"] = no_op
+            record["stall_streak"] = stall.streak
+            record["stall_detected"] = stall.detected
+            if stall.reset:
+                recovery_record = record
+                record.update(context_recovery_status="pending",
+                              context_recovery_attempts=[],
+                              recovery_reason="stall")
         record.update(
             response_elapsed_ms=(received_at - started) * 1000,
             action_status="inference_error" if "error" in record else "empty_action",
         )
         records.append(record)
         return thought, action, record
+
+    def dispatch_queued_action():
+        """Hand the queued action to the action worker."""
+        nonlocal queued, executing, active_record, active_timing
+        action, active_record = queued
+        queued = None
+        game._check_stop()
+        active_timing = {}
+        handoff = {} if latency is None else dict(continuity=continuity, next_requested_at=requested_at,
+                                                 predicted_latency=latency.seconds)
+        executing = action_executor.submit(_execute_batch, game, action, active_timing,
+                                            args.handoff_release_keys, pending, **handoff)
+        active_record["action_status"] = "executing"
 
     try:
         model_client.reset()
@@ -275,61 +369,67 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
                               f"discarding and retrying in {retry.delay:g}s: "
                               f"{record.get('error', 'Model returned no action frames')}", flush=True)
 
-                if pending is None and executing is None and not (step_interval and queued is not None):
-                    # An early reply waits for the current batch to finish. A late
-                    # reply ends the idle wait immediately. In both cases sample
-                    # NOW, before dispatching the returned action, not at reply
-                    # arrival or batch completion if the other is still pending.
-                    # A paced run samples only when no action is waiting to be
-                    # dispatched, so the frame shows the game after the last step.
-                    if (args.max_steps == 0 or requests < args.max_steps) and retry.remaining() == 0:
+                if not legacy_capture and executing is None and queued is not None:
+                    # Dispatch the action before taking the next frame. A frame
+                    # taken while the action is still queued shows the screen
+                    # from before that action, so the model reads its own
+                    # action as having changed nothing.
+                    dispatch_queued_action()
+
+                if pending is None and executing is None and (legacy_capture or queued is None):
+                    # The pipeline is idle, which means the last action has run:
+                    # the frame taken now shows the game after that step. A paced
+                    # run additionally waits for its capture slot. In the legacy
+                    # order the frame is taken while an action is still waiting
+                    # to be dispatched, so the inference overlaps that action.
+                    if recovery_record is not None and retry.remaining() == 0:
+                        # Both workers are idle; no request or action can race
+                        # the server reset. Capture a new frame only afterwards.
+                        # The reset is not gated on the step limit: it is
+                        # housekeeping, not another request.
+                        game._execute_no_op_action()
+                        attempt = {"started_at_unix": time.time()}
+                        recovery_record["context_recovery_attempts"].append(attempt)
+                        print("Stalled agent; clearing model history and KV cache."
+                              if recovery_record.get("recovery_reason") == "stall" else
+                              "Repeated invalid actions; clearing model history and KV cache.",
+                              flush=True)
+                        try:
+                            model_client.reset_context()
+                        except Exception as exc:
+                            details = error_details(exc, "request")
+                            attempt.update(error=str(exc), **details)
+                            recovery_record["context_recovery_status"] = (
+                                "retrying" if details["retryable"] else "failed")
+                            if not details["retryable"]:
+                                raise
+                            retry.defer()
+                            print(f"Model context reset failed; retrying in {retry.delay:g}s: {exc}", flush=True)
+                        else:
+                            recovery_record["context_recovery_status"] = "completed"
+                            recovery_record = None
+                            invalid_actions = 0
+                            instruction = args.instruction
+                            retry.reset()
+                            print("Model context reset; capturing a new frame and continuing.", flush=True)
+                        finally:
+                            attempt["finished_at_unix"] = time.time()
+                    if (recovery_record is None
+                            and (args.max_steps == 0 or requests < args.max_steps)
+                            and retry.remaining() == 0):
                         if step_interval:
                             # Wait for the capture slot; the frame is taken when it
-                            # opens, so the model sees the game as it is now.
+                            # opens, so the model sees the game as it is now. The
+                            # poll is fine enough that the slot is not missed by
+                            # a visible margin.
                             remaining = next_capture_at - time.monotonic()
                             if remaining > 0:
-                                game._wait(min(0.05, remaining))
+                                game._wait(min(0.01, remaining))
                                 continue
-                        if recovery_record is not None:
-                            # Both workers are idle; no request or action can race
-                            # the server reset. Capture a new frame only afterwards.
-                            game._execute_no_op_action()
-                            attempt = {"started_at_unix": time.time()}
-                            recovery_record["context_recovery_attempts"].append(attempt)
-                            print("Repeated invalid actions; clearing model history and KV cache.", flush=True)
-                            try:
-                                model_client.reset_context()
-                            except Exception as exc:
-                                details = error_details(exc, "request")
-                                attempt.update(error=str(exc), **details)
-                                recovery_record["context_recovery_status"] = (
-                                    "retrying" if details["retryable"] else "failed")
-                                if not details["retryable"]:
-                                    raise
-                                retry.defer()
-                                print(f"Model context reset failed; retrying in {retry.delay:g}s: {exc}", flush=True)
-                            else:
-                                recovery_record["context_recovery_status"] = "completed"
-                                recovery_record = None
-                                invalid_actions = 0
-                                instruction = args.instruction
-                                retry.reset()
-                                print("Model context reset; capturing a new frame and continuing.", flush=True)
-                            finally:
-                                attempt["finished_at_unix"] = time.time()
-                        if recovery_record is None:
-                            pending = submit_observation()
+                        pending = submit_observation()
 
-                if executing is None and queued is not None:
-                    action, active_record = queued
-                    queued = None
-                    game._check_stop()
-                    active_timing = {}
-                    handoff = {} if latency is None else dict(continuity=continuity, next_requested_at=requested_at,
-                                                             predicted_latency=latency.seconds)
-                    executing = action_executor.submit(_execute_batch, game, action, active_timing,
-                                                        args.handoff_release_keys, pending, **handoff)
-                    active_record["action_status"] = "executing"
+                if legacy_capture and executing is None and queued is not None:
+                    dispatch_queued_action()
 
                 flush_records()
                 futures = [future for future in (pending, executing) if future is not None]

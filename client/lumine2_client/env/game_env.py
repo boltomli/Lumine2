@@ -466,7 +466,12 @@ class GeneralGameEnv(gym.Env):
         try:
             self._assert_game_focus()
             self._executing_realtime = True
-            for slice_action in action:
+            # Every slice of the batch ends on this grid, so the scheduler
+            # lateness of one slice does not accumulate over the six.
+            origin = time.monotonic()
+            for index, slice_action in enumerate(action):
+                self._slice_origin = origin
+                self._slice_index = index
                 self._execute_one_step(slice_action)
                 if on_slice is not None:
                     on_slice(slice_action)
@@ -478,6 +483,7 @@ class GeneralGameEnv(gym.Env):
                 retain_inputs = bool(keep_inputs())
         finally:
             self._executing_realtime = False
+            self._slice_origin = None
             if not retain_inputs:
                 self._execute_no_op_action()
 
@@ -543,10 +549,17 @@ class GeneralGameEnv(gym.Env):
             result = inputs.scroll(clicks=int(wheel))
             if result is False or result is None:
                 raise RuntimeError("Input mouse wheel failed")
-        # Each slice gets its own duration. Scheduler lateness must not abort
-        # the batch or squeeze its remaining slices into an expired deadline.
-        deadline = (started + self.action_duration
-                    + self._focus_wait_seconds - focus_wait_before)
+        # Each slice gets its own duration, measured on the batch grid so the
+        # lateness of one slice does not push the next one later. Scheduler
+        # lateness must not abort the batch or squeeze its remaining slices
+        # into an expired deadline.
+        origin = getattr(self, "_slice_origin", None)
+        index = getattr(self, "_slice_index", 0)
+        if origin is None:
+            deadline = started + self.action_duration
+        else:
+            deadline = origin + (index + 1) * self.action_duration
+        deadline += self._focus_wait_seconds - focus_wait_before
         self._wait(deadline - time.monotonic())
 
     def _release_keys(self, keys):

@@ -50,20 +50,30 @@ def error_details(exc, phase):
 
 
 def infer_action(model_client, frame, instruction, system_message,
-                 observation_index, process_frame, parse_output):
-    """Return an action and its log record; only the caller writes the log."""
+                 observation_index, process_frame, parse_output, note=None):
+    """Return an action and its log record; only the caller writes the log.
+
+    A note is an extra instruction for this turn only. It travels in the user
+    message: the server keeps that message in its history and renders the text
+    after the frame. The system prompt must stay unchanged, or the server
+    would cold-start on every note.
+    """
     started = time.perf_counter()
     record = {"observation_index": observation_index, "instruction": instruction,
               "processed_frame": None, "raw_output": None,
               "request_started_at_unix": None, "response_received_at_unix": None,
               "inference_started_monotonic": started,
               "inference_started_at_unix": time.time()}
+    if note:
+        record["stall_note"] = note
     phase = "preprocess"
     try:
         processed = process_frame(frame)
         record["processed_frame"] = processed
         content = ([{"type": "image_url", "image_url": f"data:image/jpeg;base64,{processed}"}]
                    if processed else [])
+        if note:
+            content = content + [{"type": "text", "text": note}]
         phase = "request"
         record.update(request_started_at_unix=time.time(),
                       request_started_monotonic=time.perf_counter())

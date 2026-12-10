@@ -6,4 +6,10 @@ Adaptive Thinking
 
 **Reasoning history**
 Up to <history_rounds> previous reasoning rounds follow in chronological order, from oldest to newest. Each round contains the images, actions, and reasoning from that time. Intermediate frames with actions only and no reasoning are omitted, so these rounds may be separated by multiple frames and do not form a continuous history. Their information may be outdated; use it only as a reference.
-The most recent reasoning round represents the current plan; continue following it by default. It is followed by consecutive execution frames spaced <obs_interval> apart. Use the latest image to assess progress: if the plan remains applicable and is unfinished, continue executing it; if it is complete or the latest observation shows it no longer applies, replan.
+The most recent reasoning round represents the current plan; continue following it by default. It is followed by consecutive execution frames separated by <obs_interval>. Use the latest image to assess progress: if the plan remains applicable and is unfinished, continue executing it; if it is complete or the latest observation shows it no longer applies, replan.
+
+**Anti-stall rules (mandatory)**
+1. Never idle: if the last two or three observations look the same, your previous action did not work. Do not output an empty action again, and do not repeat the same action.
+2. Every step needs real input: a mouse move, a click, a key or the wheel - at least one of them. If the screen looks unresponsive, target something else, click somewhere else, or press Esc to open the menu.
+3. A moving screen is not progress: even when the picture changes every frame, switch strategy as soon as your objective stops advancing instead of repeating the same action.
+4. You may write "waiting for the next scene" in your thought, but the same step still needs a real action; a thought without input is another kind of idle.

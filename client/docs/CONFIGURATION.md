@@ -127,7 +127,9 @@ Precedence is **CLI arguments** (`--instruction`, `--process-name`) **> per-game
 }
 ```
 
-**Batch-handoff keys** (`default_handoff_release_keys` / `handoff_release_keys`): if an action batch finishes while the next batch is still being inferred, these keys are released immediately. Movement keys are typical choices to prevent continued movement. Other held keys remain pressed for up to another 100 ms while awaiting the next batch. If the next batch is already ready, no keys are released early.
+**Batch-handoff keys** (`default_handoff_release_keys` / `handoff_release_keys`): if an action batch finishes while the next batch is still being inferred, these keys are released immediately. Movement keys are typical choices to prevent continued movement. Other held keys remain pressed for up to another 100 ms while awaiting the next batch.
+
+Whether keys survive the handoff depends on the capture order: with `--capture-order after-action` (the reasoning default) no successor is being inferred at the handoff point, so the movement keys are released at the end of every batch and the character pauses briefly between batches, in exchange for the model seeing the result of its own previous action on every step. With `before-action` (the instant default) the successor is already being inferred, and a model that replies fast enough keeps the movement keys held.
 
 Key names follow `FORMAT_MAPPING` in `lumine2_client/model/action_protocol.py` and are case-insensitive, for example `Up`, `Shift`, `Space` and `LB`. Unknown settings, incorrect types and unsupported key names cause startup errors.
 
@@ -146,6 +148,8 @@ Set `action_continuity.mode` to `adaptive` at the top level of `config.json` and
 An extension can hold a movement key only when it is still down and present in both final slices. Other inputs follow model timing. A stop, focus loss, expired deadline, failed request, or incompatible reply ends the hold. The client excludes replies with an inline thought from the action latency estimate and releases held movement when it receives one.
 
 For comparisons across modes, use `action_slices_finished_monotonic` or `action_slices_duration_ms` for the six model slices. `action_overrun_ms` uses the slice duration. `action_finished_monotonic` marks worker return after any handoff. Adaptive logs record the held duration and reason under `action_continuity`.
+
+The adaptive extension needs a successor reply that is already being inferred at the handoff point. With `--capture-order after-action` no successor is running yet at that moment, so the extension does not engage and the log shows the reason (`no_pending_inference`); with `before-action` the successor is already running and the extension works as designed.
 
 <a id="command-line"></a>
 
@@ -221,6 +225,31 @@ For comparisons across modes, use `action_slices_finished_monotonic` or `action_
       <td valign="top" style="overflow-wrap: anywhere;"><code>0</code></td>
     </tr>
     <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--capture-<wbr>order</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">When the next frame is captured. <code>after-action</code> takes it once the previous action has run, so every step shows the model the result of its own action, at the cost of about 200 ms per step; <code>before-action</code> takes it before the action runs, so the inference overlaps the action: the step is shorter but the picture lags one step; <code>auto</code> uses the former for reasoning and the latter for instant</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>auto</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--stall-<wbr>streak</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">How many consecutive idle steps (no click, key or mouse movement, and an unchanged frame) count as a stall; the client then reminds the model to change strategy in the next request. <code>0</code> disables the guard</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>3</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--stall-<wbr>frame-<wbr>delta</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">A frame difference below this value counts as “the screen did not change” (between 0 and 1; smaller is stricter)</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>0.002</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--stall-<wbr>resets</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">How often a stalled agent may have its model history and KV cache cleared before the client starts over</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>3</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--action-<wbr>settle-ms</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">How long the client waits after an action for a frame that was captured after it; <code>0</code> disables the wait</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>200</code></td>
+    </tr>
+    <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>--execution-data-path</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">JSONL log path</td>
       <td valign="top" style="overflow-wrap: anywhere;"><code>execution_<wbr>data/<wbr>general_<wbr>game_<wbr>async_<wbr>&lt;timestamp&gt;.jsonl</code></td>
@@ -237,6 +266,22 @@ For comparisons across modes, use `action_slices_finished_monotonic` or `action_
     </tr>
   </tbody>
 </table>
+
+<a id="cadence"></a>
+
+### Sampling cadence and the anti-stall guard
+
+The client runs **previous action finished → capture → inference → run the action**. The frame the model sees always contains the result of the previous batch, so it never reads a picture in which its own action has not happened yet.
+
+Instant mode defaults to the other order: **capture → inference overlapping the action**. Its step lasts a fraction of a second to a second, where another 200 ms is a visible share, so the inference overlaps the action by default: the step is about 200 ms shorter, at the price of a picture that lags one step behind. A reasoning step takes seconds, where those 200 ms are noise, so it defaults to "capture after the action". Use `--capture-order` to force either order. The anti-stall guard runs in both modes.
+
+- **Capture time**: taking a frame costs time, so the cadence must not accumulate that cost. A `--step-interval` run places its captures on a fixed grid anchored on the frame itself; as long as one inference fits inside the interval, the real period equals the setting.
+- **Action duration**: all six slices of a batch end on the same grid, so scheduler jitter does not accumulate from slice to slice and `action_overrun_ms` stays close to zero.
+- **Settling**: the client waits (up to `--action-settle-ms`) for a frame that was captured after the action it is about to judge, instead of a picture from before that action.
+
+**Anti-stall guard**: when the model produces no input at all and the screen does not change for `--stall-streak` consecutive steps (a frame difference below `--stall-frame-delta`), the client treats it as a stall and appends a short instruction to the **user message of the next request**. The system prompt stays untouched, so the server does not cold-start. If the model keeps idling after that, the client clears the model history and the KV cache and starts over, at most `--stall-resets` times.
+
+The execution log records the matching fields: `frame_delta` (the difference between two frames), `capture_interval_ms` (the real sampling interval), `action_is_noop`, `stall_streak` and `stall_note`.
 
 Capture covers an entire display, not a single window. With multiple displays, use `--monitor-index` to select the one containing the game. Windows determines the numbering; display 1 is usually the primary display. On Linux, a Wayland session lets you pick the display in its screen-sharing dialog and ignores `--monitor-index`; an X11 session numbers the primary display 1.
 
@@ -285,8 +330,10 @@ The system prompt has two parts:
 - `prompts/games/<game>.txt` is shared by both modes and contains the mode description, output format, controls, and gameplay instructions (ending before the `**Operating Mode**` / `**运行模式**` section). Built-in prompts follow the `<game>_en.txt` / `<game>_cn.txt` convention (e.g., `cyberpunk_2077_en.txt`, `genshin_impact_cn.txt`, `spider_man_2_en.txt`).
 - `prompts/modes/<mode>.txt` supplies the mode-specific ending: operating mode, objective, and—for Adaptive Thinking (`reasoning`)—history instructions. Prompts ending in `_en` automatically pair with `<mode>.en.txt`.
 
-After joining them, `<instruction>` is replaced with the task objective, `<history_rounds>` with the server's `reasoning_history_rounds`, and `<obs_interval>` with the real sampling interval of the run (`200ms` by default, `5s` with `--step-interval 5`).
+After joining them, `<instruction>` is replaced with the task objective, `<history_rounds>` with the server's `reasoning_history_rounds`, and `<obs_interval>` with the real sampling interval of the run (one model reply by default, `5 seconds` with `--step-interval 5`).
 
-A prompt without `<obs_interval>` keeps its original wording. With `--step-interval`, the client appends a short "Runtime cadence" note to the system prompt so the model knows the game keeps running between two frames.
+A prompt without `<obs_interval>` keeps its original wording. The client always appends a short "Runtime cadence" note to the system prompt so the model knows the game keeps running between two frames and that waiting for one more frame is not cheap. That matters most in the default pace: the model receives a frame taken after the previous reply, so the real interval is seconds, not the protocol's 200 ms.
+
+`prompts/modes/<mode>.txt` also carries **anti-stall rules** shared by both modes: do not idle while the screen stays the same, and always produce real mouse or keyboard input.
 
 **Adding or customizing prompts:** The repository ships two generic puzzle-game templates, `puzzle_generic_cn.txt` and `puzzle_generic_en.txt`, with a common key list and puzzle strategy; copy one and rewrite the "Current game" and "Current game's basic controls" sections for your game. To add any other game, copy an existing file in `prompts/games/` to `prompts/games/<game>_en.txt` (or `_cn.txt`) and adapt its controls and gameplay section. We recommend matching the system prompt language to the game's in-game language. You can also freely customize or expand any system prompt—for example, by adding game-specific knowledge, mechanics, tips, or strategies—to steer the agent's behavior and improve its performance.
