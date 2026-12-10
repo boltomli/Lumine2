@@ -252,6 +252,9 @@ class MLXSession:
     # The system prompt's token ids, kept apart from the turns so that a
     # rebuild can put it back.
     system_ids: list = field(default_factory=list, init=False)
+    # True when the system prompt was prefilled on its own, so it is not part
+    # of any turn's rows.
+    system_prefilled: bool = field(default_factory=bool, init=False)
 
     def __post_init__(self):
         if self.image_token_index is None:
@@ -274,6 +277,7 @@ class MLXSession:
         self.turn_records = []
         self.pinned_rows = 0
         self.system_ids = []
+        self.system_prefilled = False
         merge = getattr(self.model.config, "vision_config", None)
         merge_size = getattr(merge, "spatial_merge_size", 2) if merge else 2
         image_token = getattr(self.model.config, "image_token_id", None)
@@ -281,6 +285,54 @@ class MLXSession:
             image_token = getattr(self.model.config, "image_token_index", 0)
         self.rope = RopeTracker(image_token, merge_size)
         self.messages = [{"role": "system", "content": self.system_prompt}]
+
+    def warmup(self, system_prompt=None):
+        """Prefill the system prompt on its own.
+
+        The game's system prompt is around 1100 tokens, and prefilling them
+        takes the model several seconds -- more than a whole action is
+        allowed to take.  Doing it before the first request arrives keeps
+        the first action inside the same budget as the ones after it.
+
+        The rows stay pinned, so the window never evicts them.  Returns True
+        when the prompt was prefilled.
+        """
+        if self.turn_records or self.cached_ids:
+            return False
+        text = system_prompt if system_prompt is not None else self.system_prompt
+        # The chat template needs a user message, so one is rendered with a
+        # marker in it and the prefix in front of the marker is what gets
+        # prefilled: the system prompt plus the header of the user turn.
+        marker = "\x00warmup\x00"
+        rendered = self.processor.apply_chat_template(
+            [{"role": "system", "content": text},
+             {"role": "user", "content": marker}],
+            tokenize=False, add_generation_prompt=False,
+        )
+        cut = rendered.find(marker)
+        if cut < 0:
+            return False
+        prefix = rendered[:cut]
+        inputs = prepare_inputs(
+            self.processor,
+            images=None,
+            prompts=prefix,
+            image_token_index=self.image_token_index,
+            add_special_tokens=False,
+            return_tensors="mlx",
+        )
+        ids = [int(t) for t in inputs["input_ids"].reshape(-1)]
+        if not ids:
+            return False
+        self._prefill_ids(ids, None, [])
+        self.cached_ids = list(ids)
+        self.all_ids = list(ids)
+        self.rendered = prefix
+        self.pinned_rows = len(ids)
+        self.system_ids = list(ids)
+        self.system_prefilled = True
+        self.controller.pinned_rows = len(ids)
+        return True
 
     @property
     def context_tokens(self):
@@ -383,14 +435,24 @@ class MLXSession:
             logits_processors=logits_processors,
             **extra,
         )
+        # The first token only arrives once the prompt has been prefilled, so
+        # the two costs -- prefilling the new frame and decoding the answer --
+        # can be told apart.  The per-action budget needs both: the prefill
+        # grows with the window, the decode with the length of the thought.
+        first_yield = None
         for token, _ in gen:
+            if first_yield is None:
+                first_yield = time.perf_counter()
+                stats.prefill_s = first_yield - t0
             generated.append(token)
             if criteria is not None and criteria(token):
                 break
         mx.eval(self.model.parameters())
 
-        stats.decode_s = time.perf_counter() - t0
-        stats.prefill_s = stats.decode_s  # the two are not separable here
+        total_s = time.perf_counter() - t0
+        if first_yield is None:
+            stats.prefill_s = total_s
+        stats.decode_s = total_s - stats.prefill_s
         stats.generated_tokens = len(generated)
         stats.total_s = time.perf_counter() - t_start
         stats.peak_memory_gib = mx.get_peak_memory() / 2**30
@@ -456,6 +518,10 @@ class MLXSession:
         """How many of a turn's rows are the system prompt."""
         if index != 0:
             return 0
+        if self.system_prefilled:
+            # The system prompt was prefilled on its own, so it is not part
+            # of any turn's rows.
+            return 0
         if self.pinned_rows:
             return self.pinned_rows
         # The first turn's suffix starts with the system prompt.  Find where it
@@ -502,8 +568,13 @@ class MLXSession:
         stats.evicted_rows = evicted
 
     def _live_turns(self):
-        """How many turns still have rows in the cache."""
-        return sum(1 for r in self.turn_records if r.rows > 0)
+        """How many turns still have rows in the cache.
+
+        The system prompt is pinned: once the first turn's own rows have been
+        evicted, what is left of that record is the pinned prefix, not a
+        turn.  Counting it would shrink the window by one.
+        """
+        return sum(1 for r in self.turn_records if r.rows > r.pinned)
 
     def _slide_window(self, incoming_tokens, keep_turns):
         """Drop the oldest turns' rows, keeping the recurrent state.
@@ -528,10 +599,8 @@ class MLXSession:
                 continue
             first = record.start + record.pinned
             evicted += self.controller.evict(first, drop)
-            record.rows -= drop
-            record.pinned = 0
-            record.start = first
-            record.image = None   # the frame is out of the window
+            record.rows -= drop        # only the pinned prefix is left
+            record.image = None        # the frame is out of the window
         return evicted
 
     def _trim_window(self):
