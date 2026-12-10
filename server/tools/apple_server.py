@@ -1,0 +1,415 @@
+"""Serve the int4 artifact on Apple Silicon over the OpenAI-compatible API.
+
+This is the Mac counterpart of ``sash.server``: same endpoints, same request
+and response shapes, same session semantics -- the game client cannot tell
+which one it is talking to.
+
+    python tools/apple_server.py --model ../models/Lumine2-int4 --port 8000
+
+What it reuses from the CUDA server:
+
+* ``sash.protocol.action_validation`` -- reply validation;
+* ``sash.protocol.action_only``      -- the action-only decoding policy;
+* ``sash.protocol.reasoning_history`` -- the thinking history;
+* ``sash.special_tokens``             -- the token ids the policy needs.
+
+What it cannot reuse: the CUDA engine itself.  The turn runs through
+``tools.mlx_session``, which keeps one KV cache per session and prefills only
+the new frame.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import copy
+import io
+import sys
+import threading
+import time
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import mlx.core as mx  # noqa: E402
+from fastapi import FastAPI, HTTPException  # noqa: E402
+from fastapi.responses import JSONResponse  # noqa: E402
+from PIL import Image  # noqa: E402
+
+from sash.protocol.action_only import (  # noqa: E402
+    FORBIDDEN_IDS,
+    FORBIDDEN_MARKERS,
+    PROTOCOL_VERSION,
+    ZERO_MASS_LOGIT,
+)
+from sash.protocol.action_validation import validate_action_reply  # noqa: E402
+from sash.protocol.reasoning_history import ReasoningHistory  # noqa: E402
+from tools.mlx_session import MLXSession  # noqa: E402
+
+MODEL_NAME = "Lumine2"
+IDLE_RESET_SECS = 10.0
+ACTION_WINDOW_FRAMES = 6
+REASONING_HISTORY_ROUNDS = 15
+
+
+class State:
+    model = None
+    processor = None
+    config = None
+    session: MLXSession | None = None
+    reasoning: ReasoningHistory | None = None
+    system_prompt: str | None = None
+    last_request_ts = 0.0
+    total_turns = 0
+    last_stats = None
+    # Server-owned policy, mirrored by the CUDA server's startup flags.
+    reasoning_mode = True
+    force_thinking_steps = 0
+    action_window_frames = ACTION_WINDOW_FRAMES
+    reasoning_history_rounds = REASONING_HISTORY_ROUNDS
+    max_len = 24_000
+    window_policy = "rebuild"
+    window_turns = 6
+    reasoning_temperature = 1.0
+    reasoning_top_p = 1.0
+    action_temperature = 1.0
+    action_top_p = 1.0
+    lock = threading.Lock()      # one inference at a time (409 for the rest)
+    session_lock = threading.Lock()
+
+
+STATE = State()
+
+
+# ── request helpers ──────────────────────────────────────────────────────────
+def _decode_image_url(part: dict):
+    """Turn an OpenAI image_url part into a PIL image."""
+    raw = part.get("image_url")
+    url = raw.get("url", "") if isinstance(raw, dict) else (raw or "")
+    if not isinstance(url, str) or not url:
+        raise ValueError("image_url part has no url")
+    if url.startswith("data:"):
+        head, _, payload = url.partition(",")
+        if not payload:
+            raise ValueError("malformed data url")
+        if ";base64" in head:
+            data = base64.b64decode(payload)
+        else:
+            data = payload.encode()
+    else:
+        raise ValueError("only data: image urls are supported")
+    return Image.open(io.BytesIO(data)).convert("RGB")
+
+
+def _split_messages(messages):
+    """Return (system_text, user_content_parts) from the request messages."""
+    system = None
+    user_parts = []
+    for message in messages:
+        role = message.get("role")
+        if role == "system":
+            system = message.get("content")
+        elif role == "user":
+            content = message.get("content")
+            if isinstance(content, str):
+                user_parts.append({"type": "text", "text": content})
+            elif isinstance(content, list):
+                user_parts.extend(p for p in content if isinstance(p, dict))
+    if system is None:
+        raise ValueError("the request has no system message")
+    if not isinstance(system, str):
+        raise ValueError("the system message must be a string")
+    return system, user_parts
+
+
+def _fill_prompt(system_text: str, action_only: bool) -> str:
+    """Fill the runtime placeholders the CUDA server also fills."""
+    mode = "Instant" if action_only else "Adaptive Thinking"
+    if "<thinking_mode>" in system_text:
+        system_text = system_text.replace("<thinking_mode>", mode)
+    return system_text
+
+
+def _action_only_processor():
+    """Mask the thinking markers out of the target distribution.
+
+    The CUDA server does the same thing inside its captured graph
+    (``sash.protocol.action_only.mask_reasoning_logits``); this is the MLX
+    equivalent, applied after the temperature transform.
+    """
+    ids = mx.array(list(FORBIDDEN_IDS))
+
+    def _mask(tokens, logits):
+        logits[:, ids] = ZERO_MASS_LOGIT
+        return logits
+
+    return _mask
+
+
+def _sanitize_history(history):
+    """Strip raw image payloads down to image_ref placeholders."""
+    out = []
+    for turn_idx, pair in enumerate(history):
+        sanitized = []
+        for message in pair:
+            content = message.get("content")
+            if isinstance(content, list):
+                parts = []
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "image_url":
+                        raw = part.get("image_url")
+                        url = raw.get("url", "") if isinstance(raw, dict) else (raw or "")
+                        parts.append({"type": "image_ref", "turn": turn_idx,
+                                      "bytes": len(url) if isinstance(url, str) else 0})
+                    else:
+                        parts.append(copy.deepcopy(part))
+                sanitized.append({**message, "content": parts})
+            else:
+                sanitized.append(dict(message))
+        out.append(sanitized)
+    return out
+
+
+# ── app ──────────────────────────────────────────────────────────────────────
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    from mlx_vlm.utils import load_processor
+
+    from tools.mlx_load_int4 import load_int4_model
+
+    args = app.state.args
+    print(f"[apple-server] loading {args.model}", flush=True)
+    model, config = load_int4_model(args.model, verbose=True)
+    STATE.model = model
+    STATE.config = config
+    STATE.processor = load_processor(Path(args.model))
+    STATE.reasoning_mode = args.reasoning
+    STATE.force_thinking_steps = args.force_thinking_steps
+    STATE.action_window_frames = args.action_window_frames
+    STATE.reasoning_history_rounds = args.reasoning_history_rounds
+    STATE.max_len = args.max_len
+    STATE.window_policy = args.window
+    STATE.window_turns = args.window_turns
+    STATE.reasoning = ReasoningHistory(history_rounds=args.reasoning_history_rounds)
+    print(f"[apple-server] ready on {args.host}:{args.port} "
+          f"({'reasoning' if args.reasoning else 'instant'} mode)", flush=True)
+    yield
+
+
+app = FastAPI(title="Lumine 2 (Apple Silicon / int4)", lifespan=lifespan)
+
+
+@app.get("/health")
+def health():
+    session = STATE.session
+    body = {
+        "status": "ok",
+        "engine": "mlx-int4",
+        "backend": "apple-silicon",
+        "device": mx.device_info().get("device_name", "unknown"),
+        "model": MODEL_NAME,
+        "busy": STATE.lock.locked(),
+        "action_only_supported": True,
+        "action_only_protocol_version": PROTOCOL_VERSION,
+        "action_only_forbidden_markers": list(FORBIDDEN_MARKERS),
+        "action_only_streaming_supported": False,
+        # The mode is server-owned; the client reads it from here.
+        "reasoning": STATE.reasoning_mode,
+        "force_thinking_steps": STATE.force_thinking_steps,
+        "action_window_frames": STATE.action_window_frames,
+        "max_len": STATE.max_len,
+        "reasoning_history_rounds": STATE.reasoning.history_rounds if STATE.reasoning else 0,
+        "reasoning_rounds": len(STATE.reasoning.reasoning) if STATE.reasoning else 0,
+        "action_frames": STATE.reasoning.action_frames if STATE.reasoning else 0,
+        "weights_active_gib": round(mx.get_active_memory() / 2**30, 3),
+        "weights_peak_gib": round(mx.get_peak_memory() / 2**30, 3),
+        "session": {
+            "turns": session.turns if session else 0,
+            "context_tokens": session.context_tokens if session else 0,
+            "live_rows": session.live_rows if session else 0,
+            "total_turns": STATE.total_turns,
+        },
+        "window_policy": STATE.window_policy,
+        "window_turns": STATE.window_turns,
+        "last_turn": STATE.last_stats.as_dict() if STATE.last_stats else None,
+    }
+    if STATE.reasoning_mode:
+        body["reasoning_temperature"] = STATE.reasoning_temperature
+        body["reasoning_top_p"] = STATE.reasoning_top_p
+    body["action_temperature"] = STATE.action_temperature
+    body["action_top_p"] = STATE.action_top_p
+    return body
+
+
+@app.get("/v1/models")
+def models():
+    return {"object": "list", "data": [
+        {"id": MODEL_NAME, "object": "model", "created": 0, "owned_by": "lumine"},
+    ]}
+
+
+@app.post("/reset")
+def reset():
+    with STATE.session_lock:
+        if STATE.session:
+            STATE.session.reset()
+        if STATE.reasoning:
+            STATE.reasoning = ReasoningHistory(history_rounds=STATE.reasoning.history_rounds)
+        STATE.system_prompt = None
+    return {"status": "reset"}
+
+
+@app.post("/v1/chat/completions")
+def chat_completions(body: dict):
+    if not STATE.model:
+        raise HTTPException(status_code=503, detail="the model is still loading")
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise HTTPException(status_code=400, detail="messages must be a non-empty list")
+
+    action_only = bool(body.get("action_only", False)) or not STATE.reasoning_mode
+    max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 512)
+    include_context = bool(body.get("include_reasoning_context", False)) or STATE.reasoning_mode
+
+    try:
+        system_text, user_parts = _split_messages(messages)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    system_text = _fill_prompt(system_text, action_only)
+
+    image = None
+    text = ""
+    for part in user_parts:
+        if part.get("type") == "image_url":
+            try:
+                image = _decode_image_url(part)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"bad image: {exc}") from exc
+        elif part.get("type") == "text":
+            text += part.get("text", "")
+
+    # One inference at a time; the CUDA server answers 409 for the others.
+    if not STATE.lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Model inference slot is busy")
+    try:
+        return _run_turn(system_text, image, text, max_tokens, action_only, include_context)
+    finally:
+        STATE.lock.release()
+
+
+def _run_turn(system_text, image, text, max_tokens, action_only, include_context):
+    started = time.perf_counter()
+
+    # A changed system prompt invalidates the cached prefix.
+    with STATE.session_lock:
+        if STATE.session is None or STATE.system_prompt != system_text:
+            STATE.session = MLXSession(
+                model=STATE.model,
+                processor=STATE.processor,
+                config=STATE.config,
+                system_prompt=system_text,
+                max_tokens=max_tokens,
+                temperature=0.0,
+                max_context=STATE.max_len,
+                window_policy=STATE.window_policy,
+                window_turns=STATE.window_turns,
+            )
+            STATE.system_prompt = system_text
+            STATE.reasoning = ReasoningHistory(
+                history_rounds=STATE.reasoning.history_rounds if STATE.reasoning else REASONING_HISTORY_ROUNDS
+            )
+        session = STATE.session
+
+    processors = [_action_only_processor()] if action_only else None
+    reply, stats = session.turn(
+        image_path=image,
+        text=text,
+        max_tokens=max_tokens,
+        logits_processors=processors,
+    )
+    reply = reply.strip()
+
+    # Validate the envelope the client is about to parse.
+    try:
+        validate_action_reply(reply)
+    except ValueError as exc:
+        print(f"[apple-server] invalid reply: {exc}\n  raw: {reply!r}", flush=True)
+        raise HTTPException(status_code=500,
+                            detail=f"invalid action reply: {exc}; raw={reply!r}") from exc
+
+    user_message = {"role": "user", "content": [
+        *([{"type": "image_url", "image_url": {"url": "<image>"}}] if image is not None else []),
+        *([{"type": "text", "text": text}] if text else []),
+    ]}
+    STATE.reasoning.append_turn(user_message, reply)
+
+    STATE.total_turns += 1
+    STATE.last_request_ts = time.time()
+    STATE.last_stats = stats
+
+    response = {
+        "id": f"chatcmpl-{uuid.uuid4().hex}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": body_model(),
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": reply},
+            "finish_reason": "stop",
+        }],
+        "usage": {
+            "prompt_tokens": stats.prompt_tokens,
+            "completion_tokens": stats.generated_tokens,
+            "total_tokens": stats.prompt_tokens + stats.generated_tokens,
+        },
+    }
+    if include_context:
+        response["reasoning_context"] = {
+            "history": _sanitize_history(STATE.reasoning.reasoning),
+            "reasoning_history_rounds": STATE.reasoning.history_rounds,
+            "action_frames_before_current": STATE.reasoning.action_frames,
+            "action_window_frames": ACTION_WINDOW_FRAMES,
+        }
+    response["x_timing"] = {
+        **stats.as_dict(),
+        "total_ms": round((time.perf_counter() - started) * 1000, 1),
+    }
+    return JSONResponse(response)
+
+
+def body_model():
+    return MODEL_NAME
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", default="../models/Lumine2-int4")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--reasoning", dest="reasoning", action="store_true", default=True,
+                    help="thinking mode (the CUDA server's default)")
+    ap.add_argument("--no-reasoning", dest="reasoning", action="store_false",
+                    help="instant mode: actions only")
+    ap.add_argument("--reasoning-history-rounds", type=int, default=REASONING_HISTORY_ROUNDS)
+    ap.add_argument("--action-window-frames", type=int, default=ACTION_WINDOW_FRAMES)
+    ap.add_argument("--force-thinking-steps", type=int, default=0)
+    ap.add_argument("--max-len", type=int, default=24_000)
+    ap.add_argument("--window", default="rebuild", choices=["none", "slide", "rebuild"],
+                    help="what happens when the context outgrows --max-len: "
+                         "none resets the session, slide drops the oldest turns' "
+                         "KV rows and keeps the recurrent state, rebuild rolls the "
+                         "recurrent state back and prefills the retained turns")
+    ap.add_argument("--window-turns", type=int, default=6,
+                    help="how many turns the rebuild policy keeps")
+    args = ap.parse_args(argv)
+
+    import uvicorn
+    app.state.args = args
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()
