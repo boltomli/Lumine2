@@ -68,6 +68,10 @@ import mlx.core as mx  # noqa: E402
 
 from mlx_vlm.utils import prepare_inputs  # noqa: E402
 
+# The CUDA server stops a turn on these two ids: the action envelope's end,
+# or the chat template's turn end.  They live in sash.special_tokens so that the
+# server and this Apple tool cannot drift apart.
+from sash.special_tokens import STOP_IDS  # noqa: E402
 from tools.mlx_cache import (  # noqa: E402
     SlidingKVCache,
     WindowController,
@@ -76,9 +80,6 @@ from tools.mlx_cache import (  # noqa: E402
 )
 
 DEFAULT_MAX_TOKENS = 64
-# The CUDA server stops a turn on these two ids (sash.special_tokens.STOP_IDS):
-# the action envelope's end, or the chat template's turn end.
-STOP_TOKEN_IDS = (248078, 248046)
 # How many cached tokens the session keeps before the window starts sliding.
 DEFAULT_MAX_CONTEXT = 24_000
 
@@ -366,7 +367,7 @@ class MLXSession:
         criteria = getattr(tokenizer, "stopping_criteria", None)
         if criteria is not None:
             criteria.reset(getattr(self.model.config, "eos_token_id", None))
-            criteria.add_eos_token_ids(list(STOP_TOKEN_IDS))
+            criteria.add_eos_token_ids(list(STOP_IDS))
 
         generated = []
         gen = generate_step(
