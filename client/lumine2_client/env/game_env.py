@@ -21,6 +21,8 @@ import numpy as np
 
 from lumine2_client.env import platform_modules
 from lumine2_client.env.action_continuity import Observation
+from lumine2_client.model.action_protocol import split_evenly
+from lumine2_client.model.frame_size import scaled_frame_size
 
 desktop, inputs = platform_modules()
 CAPTURE_BEFORE_COUNTDOWN = desktop.CAPTURE_BEFORE_COUNTDOWN
@@ -28,6 +30,41 @@ CAPTURE_BEFORE_COUNTDOWN = desktop.CAPTURE_BEFORE_COUNTDOWN
 
 MOUSE_BUTTON_MAPPING = {"LMB": "left", "MMB": "middle", "RMB": "right"}
 MAX_FRAME_AGE_SECONDS = 2
+
+
+def mouse_input_scale(frame_width, frame_height, pointer_scale=1.0):
+    """Return the input units per model-input pixel, per axis.
+
+    The model plans in the pixels of the frame it saw.  That frame is a crop
+    of the screen in physical pixels, possibly downscaled for the model, and
+    the platform scales relative mouse input by the display DPI (a 150%
+    display travels 1.5 physical pixels per unit).  Multiplying a model
+    displacement by the result turns it into the units the input layer needs.
+    """
+    model_width, model_height = scaled_frame_size(frame_width, frame_height)
+    scale_x = (frame_width / model_width) if model_width else 1.0
+    scale_y = (frame_height / model_height) if model_height else 1.0
+    if pointer_scale and pointer_scale > 0:
+        scale_x /= pointer_scale
+        scale_y /= pointer_scale
+    return (scale_x, scale_y)
+
+
+def scale_mouse_slices(action, scale):
+    """Rescale the mouse part of an action batch, keeping every total exact."""
+    scale_x, scale_y = scale
+    if not action or (scale_x == 1.0 and scale_y == 1.0):
+        return action
+    total_x = sum(int(mouse[0]) for mouse, _ in action)
+    total_y = sum(int(mouse[1]) for mouse, _ in action)
+    scaled_x = int(round(total_x * scale_x))
+    scaled_y = int(round(total_y * scale_y))
+    if (scaled_x, scaled_y) == (total_x, total_y):
+        return action
+    parts_x = split_evenly(scaled_x, len(action))
+    parts_y = split_evenly(scaled_y, len(action))
+    return [((parts_x[index], parts_y[index], int(mouse[2])), keys)
+            for index, (mouse, keys) in enumerate(action)]
 
 
 def _open_timer():
@@ -120,6 +157,9 @@ class GeneralGameEnv(gym.Env):
         self.crop_to_window = crop_to_window
         self._monitor_rect = self._get_monitor_rect(monitor_index)
         self._last_crop_size = None
+        # The size of the frame the model sees, in physical screen pixels.
+        self.frame_size = None
+        self._logged_mouse_scale = None
         self.observation_space = spaces.Box(low=0, high=255, shape=(1080, 1920, 3), dtype=np.uint8)
         self.active_keys = set()
         self.frame_buffer = None
@@ -281,7 +321,11 @@ class GeneralGameEnv(gym.Env):
                         # self.frame_buffer is replaced atomically with a new snapshot in
                         # _store_frame and never mutated in place; pass it directly without
                         # a redundant full-resolution copy before optional window cropping.
-                        return self._crop_frame_to_window(self.frame_buffer), {
+                        cropped = self._crop_frame_to_window(self.frame_buffer)
+                        # The model plans its mouse movement in the pixels of this
+                        # frame; the input layer needs the size to convert it.
+                        self.frame_size = (cropped.shape[1], cropped.shape[0])
+                        return cropped, {
                             "observation_captured_at_unix": self.frame_captured_at_unix,
                             "observation_frame_id": self.frame_num,
                             "observation_age_ms": age * 1000,
@@ -466,6 +510,9 @@ class GeneralGameEnv(gym.Env):
         try:
             self._assert_game_focus()
             self._executing_realtime = True
+            # The model planned the movement in the pixels of the frame it saw;
+            # the input layer moves the pointer in screen pixels.
+            action = scale_mouse_slices(action, self._pointer_scale())
             # Every slice of the batch ends on this grid, so the scheduler
             # lateness of one slice does not accumulate over the six.
             origin = time.monotonic()
@@ -513,6 +560,36 @@ class GeneralGameEnv(gym.Env):
         if confinement is not None and self.game_hwnd:
             return confinement(self.game_hwnd)
         return nullcontext()
+
+    def _pointer_scale(self):
+        """Return the input units per model-input pixel, per axis.
+
+        The model sees a capture of the game window in screen pixels, possibly
+        downscaled for the model input, and plans a displacement in those
+        pixels.  The platform scales relative mouse input by the display DPI,
+        so the client has to divide that displacement before sending it.
+        """
+        width, height = self.frame_size or (0, 0)
+        if not width or not height:
+            return (1.0, 1.0)
+        pointer = getattr(desktop, "pointer_input_scale", None)
+        dpi_scale = 1.0
+        if pointer is not None:
+            try:
+                # Without a window the platform falls back to the system DPI.
+                dpi_scale = float(pointer(self.game_hwnd) or 1.0)
+            except Exception:
+                dpi_scale = 1.0
+        if dpi_scale <= 0:
+            dpi_scale = 1.0
+        scale = mouse_input_scale(width, height, dpi_scale)
+        if scale != self._logged_mouse_scale:
+            self._logged_mouse_scale = scale
+            model_width, model_height = scaled_frame_size(width, height)
+            print(f"Mouse input scale: x{scale[0]:.3f} y{scale[1]:.3f} "
+                  f"(frame {width}x{height} -> model {model_width}x{model_height}, "
+                  f"pointer scale {dpi_scale:.3f})", flush=True)
+        return scale
 
     def _execute_one_step(self, action):
         self._check_realtime_input()

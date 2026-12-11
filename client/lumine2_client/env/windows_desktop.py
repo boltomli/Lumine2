@@ -173,6 +173,50 @@ def center_pointer(hwnd):
     return confine_pointer(hwnd, center=True)
 
 
+_dpi_user32_api = None
+_dpi_unavailable = False
+
+
+def _dpi_user32():
+    """Return user32 with the DPI query prototypes, or None when unavailable."""
+    global _dpi_user32_api, _dpi_unavailable
+    if _dpi_unavailable:
+        return None
+    if _dpi_user32_api is None:
+        try:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+            user32.GetDpiForWindow.restype = wintypes.UINT
+            user32.GetDpiForSystem.argtypes = []
+            user32.GetDpiForSystem.restype = wintypes.UINT
+        except (AttributeError, OSError):
+            _dpi_unavailable = True
+            return None
+        _dpi_user32_api = user32
+    return _dpi_user32_api
+
+
+def pointer_input_scale(hwnd=None):
+    """Return the factor Windows applies to relative mouse input (DPI / 96).
+
+    A Per-Monitor-V2 aware process sends logical units, so SendInput moves the
+    pointer 1.5 physical pixels per unit on a 150% display.  The client plans
+    in screen pixels and has to divide by this factor.
+    """
+    user32 = _dpi_user32()
+    if user32 is None:
+        return 1.0
+    dpi = 0
+    try:
+        if hwnd:
+            dpi = int(user32.GetDpiForWindow(wintypes.HWND(hwnd)))
+        if not dpi:
+            dpi = int(user32.GetDpiForSystem())
+    except Exception:
+        dpi = 0
+    return (dpi / 96.0) if dpi > 0 else 1.0
+
+
 @contextmanager
 def pointer_confinement(hwnd):
     """Temporarily apply Win32 ClipCursor to the game's client area during injected movement.

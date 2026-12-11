@@ -56,6 +56,14 @@ def close_display():
         display.close()
 
 
+def pointer_input_scale(hwnd=None):
+    """Return the factor the platform applies to relative mouse input.
+
+    X11 relative pointer motion is not scaled by the display DPI.
+    """
+    return 1.0
+
+
 def open_input():
     linux_input.open_device()
 

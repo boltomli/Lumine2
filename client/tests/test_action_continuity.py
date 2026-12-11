@@ -47,6 +47,9 @@ class Game:
     def _check_realtime_input(self):
         pass
 
+    def _pointer_scale(self):
+        return (1.0, 1.0)
+
     def _execute_one_step(self, action):
         self.active_keys = set(action[1])
         self.time += self.action_duration
