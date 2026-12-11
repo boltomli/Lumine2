@@ -117,6 +117,7 @@ class State:
     max_len = 24_000
     window_policy = "rebuild"
     window_turns = 6
+    frame_size = (640, 360)
     reasoning_temperature = 1.0
     reasoning_top_p = 1.0
     action_temperature = 1.0
@@ -146,6 +147,47 @@ def _decode_image_url(part: dict):
     else:
         raise ValueError("only data: image urls are supported")
     return Image.open(io.BytesIO(data)).convert("RGB")
+
+
+def _fit_frame(image, box):
+    """Fit a frame into ``box`` (width, height), keeping its aspect ratio.
+
+    The frame is the largest part of a turn: a 1280x720 frame is about 900
+    tokens of vision, and prefilling them costs six seconds on an M4, while
+    640x360 costs under two.  The client is asked for a small frame, but the
+    server enforces the cap anyway -- it is the one that owns the per-action
+    time budget, and it cannot let a caller decide that.
+    """
+    if box is None:
+        return image
+    max_w, max_h = box
+    width, height = image.size
+    scale = min(1.0, max_w / max(width, 1), max_h / max(height, 1))
+    if scale >= 1.0:
+        return image
+    new_w = max(32, int(round(width * scale)))
+    new_h = max(32, int(round(height * scale)))
+    return image.resize((new_w, new_h), Image.BICUBIC)
+
+
+def _parse_frame_size(spec):
+    """Parse a "WxH" frame cap; "0"/"none" means no cap."""
+    if spec is None:
+        return None
+    if isinstance(spec, tuple):
+        return spec
+    raw = str(spec).strip().lower()
+    if raw in ("", "0", "none", "max", "auto"):
+        return None
+    if "x" not in raw:
+        raise argparse.ArgumentTypeError(f"invalid frame size {spec!r}; expected WxH")
+    try:
+        width, height = (int(part) for part in raw.split("x", 1))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid frame size {spec!r}; expected WxH") from None
+    if width < 32 or height < 32:
+        raise argparse.ArgumentTypeError(f"invalid frame size {spec!r}; both sides need 32 pixels")
+    return (width, height)
 
 
 def _split_messages(messages):
@@ -313,14 +355,15 @@ class _ThinkingGate:
             return logits
         last = int(tokens[-1])
         self.phase.after(last)
-        if last == THOUGHT_START_ID:
-            self.in_thinking = True
-            self.thought_tokens = 0
-            return logits
         if last == THOUGHT_END_ID:
             self.in_thinking = False
             return logits
-        if not self.in_thinking:
+        if last == THOUGHT_START_ID:
+            # The thought opens here, but the model has not written any of it
+            # yet: it may already want to act, so the checks below still run.
+            self.in_thinking = True
+            self.thought_tokens = 0
+        elif not self.in_thinking:
             return logits
         self.thought_tokens += 1
         if self.budget > 0 and self.thought_tokens >= self.budget:
@@ -402,6 +445,7 @@ async def lifespan(app: FastAPI):
     STATE.window_policy = args.window
     STATE.window_turns = args.window_turns
     STATE.reasoning = ReasoningHistory(history_rounds=args.reasoning_history_rounds)
+    STATE.frame_size = args.frame_size
     STATE.reasoning_temperature = args.reasoning_temperature
     STATE.reasoning_top_p = args.reasoning_top_p
     STATE.action_temperature = args.action_temperature
@@ -502,6 +546,8 @@ def health():
         },
         "window_policy": STATE.window_policy,
         "window_turns": STATE.window_turns,
+        "frame_size": (f"{STATE.frame_size[0]}x{STATE.frame_size[1]}"
+                       if STATE.frame_size else "none"),
         "last_turn": STATE.last_stats.as_dict() if STATE.last_stats else None,
     }
     if STATE.reasoning_mode:
@@ -565,7 +611,6 @@ async def chat_completions(body: dict):
                 raise HTTPException(status_code=400, detail=f"bad image: {exc}") from exc
         elif part.get("type") == "text":
             text += part.get("text", "")
-
     # One inference at a time; the CUDA server answers 409 for the others.
     if not STATE.lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Model inference slot is busy")
@@ -580,6 +625,12 @@ async def chat_completions(body: dict):
 
 def _run_turn(system_text, image, text, max_tokens, action_only, include_context):
     started = time.perf_counter()
+
+    # The frame cap belongs here, not in the client: the server is what owns
+    # the per-action time budget, and the vision tokens of a full-HD frame
+    # would blow it.
+    if image is not None:
+        image = _fit_frame(image, STATE.frame_size)
 
     # A changed system prompt invalidates the cached prefix.
     with STATE.session_lock:
@@ -705,7 +756,7 @@ def main(argv=None):
     ap.add_argument("--force-thinking-steps", type=int, default=1,
                     help="force a thought when the preceding N-1 turns did not "
                          "think; 1 thinks every turn, <= 0 lets the model choose")
-    ap.add_argument("--thinking-budget-tokens", type=int, default=40,
+    ap.add_argument("--thinking-budget-tokens", type=int, default=32,
                     help="cap a thought at this many tokens (0: no cap); the "
                          "per-action time budget is what this protects")
     ap.add_argument("--max-len", type=int, default=8192,
@@ -725,6 +776,11 @@ def main(argv=None):
     ap.add_argument("--warmup-instruction", default="",
                     help="the task instruction the game client sends, for the "
                          "<instruction> placeholder of the warmup prompt")
+    ap.add_argument("--frame-size", type=_parse_frame_size, default=(640, 360),
+                    help="the largest frame the server accepts, as WxH; it "
+                         "downscales anything larger, because a 1280x720 frame "
+                         "costs about six seconds of prefill on an M4 while "
+                         "640x360 costs under two (0 disables the cap)")
     ap.add_argument("--reasoning-temperature", type=float, default=1.0,
                     help="sampling temperature inside a thought")
     ap.add_argument("--reasoning-top-p", type=float, default=0.95,

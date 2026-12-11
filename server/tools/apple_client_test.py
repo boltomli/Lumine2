@@ -23,8 +23,17 @@ SHOTS = ROOT / "server/tests/test_data/screenshots"
 ENDPOINT = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8079"
 
 
-def frame_part(name):
+def frame_part(name, resize=None):
     raw = (SHOTS / name).read_bytes()
+    if resize is not None:
+        from io import BytesIO
+
+        from PIL import Image
+
+        image = Image.open(BytesIO(raw)).convert("RGB").resize(resize, Image.BICUBIC)
+        out = BytesIO()
+        image.save(out, format="JPEG", quality=90)
+        raw = out.getvalue()
     return {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(raw).decode()}}
 
 
@@ -40,6 +49,11 @@ def main():
     system = system.replace("<obs_interval>", "200ms").replace("<instruction>", "找出房间里的钥匙。")
 
     turns = int(sys.argv[2]) if len(sys.argv) > 2 else 3
+    frame_size = sys.argv[3] if len(sys.argv) > 3 else ""
+    resize = None
+    if frame_size and "x" in frame_size:
+        width, height = (int(part) for part in frame_size.lower().split("x", 1))
+        resize = (width, height)
     times = []
     prefill = []
     decode = []
@@ -48,7 +62,7 @@ def main():
     key_turns = 0
     for i in range(turns):
         messages = [{"role": "system", "content": system},
-                    {"role": "user", "content": [frame_part("room.png" if i % 2 == 0 else "corridor.png")]}]
+                    {"role": "user", "content": [frame_part("room.png" if i % 2 == 0 else "corridor.png", resize)]}]
         t0 = time.perf_counter()
         reply = client.complete(messages, observation_index=i)
         dt = time.perf_counter() - t0
