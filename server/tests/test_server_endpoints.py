@@ -198,45 +198,85 @@ class EndpointTests(unittest.TestCase):
 
         asyncio.run(_scenario())
 
-    def test_no_reasoning_makes_every_request_action_only_streaming_included(self):
+    def _action_only_env(self, reasoning):
+        ns, _, ex, _ = self._build_http_env()
+        ns["_reasoning"] = reasoning
+        seen = []
+
+        def fake_handle(messages, max_tokens, parse_ms=0.0, action_only=False):
+            seen.append(action_only)
+            return ACTION, {
+                "pos_before": 12, "kv_before": 12, "n_cached": 1, "image_wh": None,
+                "n_prefill_tok": 10, "n_image_tok": 0, "n_generated": 8,
+                "finish_reason": "stop", "tail_unbacked": False, "n_evicted": 0,
+                "cold_start": False, "forced_thinking": False, "started_thinking": False,
+                "steps_since_thinking": 1, "accept_rate": 0.9, "slot_accept_rates": [0.9],
+                "n_steps": 3, "parse_ms": 0.1, "prepare_ms": 0.1, "preprocess_ms": 0.1,
+                "prefill_ms": 1.0, "decode_ms": 1.0, "close_ms": 0.1,
+                "reasoning_context": {"history": []},
+            }
+
+        ns["_handle_chat"] = fake_handle
+        return ns, ex, seen
+
+    def test_the_mode_comes_from_the_server_streaming_included(self):
         for reasoning in (True, False):
-            for requested in (False, True):
-                for stream in (False, True):
-                    with self.subTest(reasoning=reasoning, requested=requested, stream=stream):
-                        ns, _, ex, _ = self._build_http_env()
-                        ns["_reasoning"] = reasoning
-                        seen = []
+            for stream in (False, True):
+                with self.subTest(reasoning=reasoning, stream=stream):
+                    ns, ex, seen = self._action_only_env(reasoning)
 
-                        def fake_handle(messages, max_tokens, parse_ms=0.0, action_only=False):
-                            seen.append(action_only)
-                            return ACTION, {
-                                "pos_before": 12, "kv_before": 12, "n_cached": 1, "image_wh": None,
-                                "n_prefill_tok": 10, "n_image_tok": 0, "n_generated": 8,
-                                "finish_reason": "stop", "tail_unbacked": False, "n_evicted": 0,
-                                "cold_start": False, "forced_thinking": False, "started_thinking": False,
-                                "steps_since_thinking": 1, "accept_rate": 0.9, "slot_accept_rates": [0.9],
-                                "n_steps": 3, "parse_ms": 0.1, "prepare_ms": 0.1, "preprocess_ms": 0.1,
-                                "prefill_ms": 1.0, "decode_ms": 1.0, "close_ms": 0.1,
-                            }
+                    async def _scenario():
+                        resp = await ns["chat_completions"](FakeRequest({
+                            "messages": [{"role": "user", "content": "frame"}],
+                            "max_tokens": 32, "stream": stream,
+                        }))
+                        if stream:
+                            chunks = [c async for c in resp.body_iterator]
+                            self.assertIn(ACTION, chunks[0].decode())
+                        else:
+                            self.assertEqual(resp.status_code, 200)
 
-                        ns["_handle_chat"] = fake_handle
+                    asyncio.run(_scenario())
+                    # Reasoning mode thinks, instant mode decodes actions only,
+                    # and the request does not get a say.
+                    self.assertEqual(seen, [not reasoning])
+                    # The decode-time switch is always cleared after the request.
+                    self.assertEqual(ex.set_action_only.call_args.args, (False,))
+                    self.assertFalse(ns["_request_slot_lock"].locked())
 
-                        async def _scenario():
-                            resp = await ns["chat_completions"](FakeRequest({
-                                "messages": [{"role": "user", "content": "frame"}],
-                                "max_tokens": 32, "stream": stream, "action_only": requested,
-                            }))
-                            if stream:
-                                chunks = [c async for c in resp.body_iterator]
-                                self.assertIn(ACTION, chunks[0].decode())
-                            else:
-                                self.assertEqual(resp.status_code, 200)
+    def test_a_request_may_not_contradict_the_server_mode(self):
+        from fastapi import HTTPException
+        for reasoning, requested in ((True, True), (False, False)):
+            with self.subTest(reasoning=reasoning, requested=requested):
+                ns, _, _ = self._action_only_env(reasoning)
+                with self.assertRaises(HTTPException) as raised:
+                    asyncio.run(ns["chat_completions"](FakeRequest({
+                        "messages": [{"role": "user", "content": "frame"}],
+                        "max_tokens": 32, "action_only": requested,
+                    })))
+                self.assertEqual(raised.exception.status_code, 400)
+                self.assertIn("mode", str(raised.exception.detail))
+                self.assertFalse(ns["_request_slot_lock"].locked())
 
-                        asyncio.run(_scenario())
-                        self.assertEqual(seen, [requested or not reasoning])
-                        # The decode-time switch is always cleared after the request.
-                        self.assertEqual(ex.set_action_only.call_args.args, (False,))
-                        self.assertFalse(ns["_request_slot_lock"].locked())
+    def test_a_request_that_agrees_with_the_server_mode_is_accepted(self):
+        for reasoning, requested in ((True, False), (False, True)):
+            with self.subTest(reasoning=reasoning, requested=requested):
+                ns, _, seen = self._action_only_env(reasoning)
+                asyncio.run(ns["chat_completions"](FakeRequest({
+                    "messages": [{"role": "user", "content": "frame"}],
+                    "max_tokens": 32, "action_only": requested,
+                })))
+                self.assertEqual(seen, [not reasoning])
+
+    def test_reasoning_mode_publishes_the_retained_prefix(self):
+        ns, _, _ = self._action_only_env(True)
+        resp = asyncio.run(ns["chat_completions"](FakeRequest({
+            "messages": [{"role": "user", "content": "frame"}],
+            "max_tokens": 32,
+        })))
+        body = json.loads(resp.body.decode())
+        self.assertIn("reasoning_context", body)
+        self.assertEqual(body["reasoning_context"], {"history": []})
 
     def test_deferred_compact_logs_exception_and_restores_cpu_affinity(self):
         ns, state, _, _ = self._build_http_env()

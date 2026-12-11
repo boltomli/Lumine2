@@ -29,12 +29,31 @@ class ActionOnlyViolation(ValueError):
     pass
 
 
-def parse_action_only(body):
+def resolve_action_only(body, *, server_reasoning):
+    """Return the decoding policy of this request.
+
+    The server owns the evaluation mode: ``--reasoning`` lets the model think,
+    ``--no-reasoning`` decodes actions only.  A client may still send
+    ``action_only``, but only to agree with the server -- a contradicting
+    value asks for a mode the server is not running, so it is rejected
+    instead of quietly switching modes behind the client's back.
+
+    The client learns the mode from ``GET /health``.
+    """
     if not isinstance(body, dict):
         raise ValueError("Chat completion body must be an object")
-    value = body.get("action_only", False)
+    expected = not server_reasoning
+    value = body.get("action_only")
+    if value is None:
+        return expected
     if type(value) is not bool:
         raise ValueError("action_only must be a JSON boolean")
+    if value != expected:
+        mode = "instant (actions only)" if expected else "reasoning"
+        raise ValueError(
+            f"action_only={str(value).lower()} contradicts the server's {mode} mode; "
+            "the server owns the mode, read it from /health"
+        )
     return value
 
 

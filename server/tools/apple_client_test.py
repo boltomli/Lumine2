@@ -17,10 +17,19 @@ from pathlib import Path
 ROOT = Path("/Volumes/MOVESPEED/songl/Lumine2")
 sys.path.insert(0, str(ROOT / "client"))
 
+from lumine2_client.cli import (  # noqa: E402
+    build_system_prompt,
+    cadence_note,
+    load_prompt,
+    prompt_language,
+    sample_interval_text,
+)
 from lumine2_client.model.client import ModelClient  # noqa: E402
 
 SHOTS = ROOT / "server/tests/test_data/screenshots"
 ENDPOINT = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8079"
+GAME = "puzzle_generic_cn"
+INSTRUCTION = "找出房间里的钥匙。"
 
 
 def frame_part(name, resize=None):
@@ -40,13 +49,28 @@ def frame_part(name, resize=None):
 def main():
     log_path = Path(tempfile.gettempdir()) / "apple_client_server_config.jsonl"
     client = ModelClient(api_url=ENDPOINT, model="Lumine2", max_tokens=256, timeout=300.0)
-    client.check_server_config(log_path=log_path)
+    server_config = client.check_server_config(log_path=log_path)
     print(f"client mode: {client.mode}")
 
-    # The client sends the system prompt with the placeholders already filled
-    # (see client/lumine2_client/cli.py build_system_prompt).
-    system = (ROOT / "client/prompts/games/puzzle_generic_cn.txt").read_text(encoding="utf-8")
-    system = system.replace("<obs_interval>", "200ms").replace("<instruction>", "找出房间里的钥匙。")
+    # The same system prompt the game client sends: the game prompt joined with
+    # the ending for the mode the server runs, the runtime placeholders filled
+    # and the cadence note appended (client/lumine2_client/cli.py).
+    step_interval = float(sys.argv[4]) if len(sys.argv) > 4 else 5.0
+    language = prompt_language(GAME)
+    template = load_prompt(GAME, client.mode)
+    system = build_system_prompt(
+        template,
+        INSTRUCTION,
+        server_config.get("reasoning_history_rounds"),
+        sample_interval_text(step_interval, language),
+    )
+    note = cadence_note(step_interval, language)
+    if note:
+        system += "\n\n" + note
+    # The real client hands its prompt to the server before the first action,
+    # so the prefill does not land inside that action.
+    if client.warmup(system):
+        print("system prompt prefilled on the server")
 
     turns = int(sys.argv[2]) if len(sys.argv) > 2 else 3
     frame_size = sys.argv[3] if len(sys.argv) > 3 else ""

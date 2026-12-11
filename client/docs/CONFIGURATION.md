@@ -220,6 +220,11 @@ The adaptive extension needs a successor reply that is already being inferred at
       <td valign="top" style="overflow-wrap: anywhere;">Off</td>
     </tr>
     <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--dump-prompt</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Write the exact system prompt this run would send to the given file and exit. The server can prefill that file (<code>--warmup-prompt-file</code>), which keeps the first action out of the prompt prefill. The client also hands its prompt to the server itself at startup, so this is only needed for a server-side warmup</td>
+      <td valign="top; overflow-wrap: anywhere;">—</td>
+    </tr>
+    <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>--user-mouse-pause-ms</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">Opt-in: pause agent for N ms after physical user mouse input (ignores injected <code>SendInput</code>); <code>0</code> disables, try <code>750</code> when enabling. Windows only</td>
       <td valign="top" style="overflow-wrap: anywhere;"><code>0</code></td>
@@ -317,9 +322,9 @@ Adaptive Thinking produces thoughts and actions when replanning is needed, and a
 
 **Instant**
 
-Instant produces actions only, with no retained thought history. The server keeps the latest `action_window_frames` frames and evicts the oldest when full. Requests carry `action_only: true`; the server blocks thought markers during decoding.
+Instant produces actions only, with no retained thought history. The server keeps the latest `action_window_frames` frames and evicts the oldest when full. The server blocks thought markers during decoding.
 
-Both modes require `/health` to provide `reasoning`, `force_thinking_steps`, `action_window_frames` and `max_len`. Reasoning mode additionally requires `reasoning_history_rounds`. Invalid server configuration causes an error at startup.
+The client follows the server, it does not configure it: it sends the system prompt and the current frame, and it executes the action the reply names. `/health` has to provide `reasoning` in both modes, and `reasoning_history_rounds` in reasoning mode -- that is what the client acts on. Everything else the server reports (`force_thinking_steps`, `action_window_frames`, `max_len`, the sampling settings) is logged, not required. A missing required field causes an error at startup. The full split of duties is in the [client and server contract](../../server/docs/CONTRACT.md).
 
 <a id="prompts"></a>
 

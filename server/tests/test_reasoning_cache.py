@@ -46,7 +46,6 @@ def _load_server_ns():
         "Req": lambda: SimpleNamespace(pos=0, rope_pos=0),
         "IMAGE_PAD_ID": 99,
         "_ms": 1,
-        "_kv_window": 131072,
         "_idle_secs": 10.0,
         "_stateless": False,
         "_force_thinking_steps": -1,

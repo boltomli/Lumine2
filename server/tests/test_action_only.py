@@ -15,7 +15,7 @@ from sash.protocol.action_only import (
     PROTOCOL_VERSION,
     ActionOnlyViolation,
     mask_reasoning_logits,
-    parse_action_only,
+    resolve_action_only,
     validate_clean_history,
     validated_decoder_policy,
 )
@@ -25,12 +25,24 @@ from tests.server_harness import load_server
 
 
 class ActionOnlyPolicyTests(unittest.TestCase):
-    def test_mask_parse_clean_history_and_policy_metadata(self):
-        self.assertFalse(parse_action_only({}))
-        self.assertTrue(parse_action_only({"action_only": True}))
+    def test_the_server_owns_the_mode_and_a_request_may_not_contradict_it(self):
+        # Reasoning server: actions only when the request says so, and the
+        # request has to agree with the mode the server is running.
+        self.assertFalse(resolve_action_only({}, server_reasoning=True))
+        self.assertFalse(resolve_action_only({"action_only": False}, server_reasoning=True))
         with self.assertRaises(ValueError):
-            parse_action_only({"action_only": "true"})
+            resolve_action_only({"action_only": True}, server_reasoning=True)
+        with self.assertRaises(ValueError):
+            resolve_action_only({"action_only": "true"}, server_reasoning=True)
 
+        # Instant server: every request is action-only, and a request may not
+        # ask for thoughts back.
+        self.assertTrue(resolve_action_only({}, server_reasoning=False))
+        self.assertTrue(resolve_action_only({"action_only": True}, server_reasoning=False))
+        with self.assertRaises(ValueError):
+            resolve_action_only({"action_only": False}, server_reasoning=False)
+
+    def test_mask_parse_clean_history_and_policy_metadata(self):
         logits = torch.randn(2, max(FORBIDDEN_IDS) + 2)
         orig = logits.clone()
         mask_reasoning_logits(logits, torch.tensor(False), torch.tensor(FORBIDDEN_IDS))
@@ -58,6 +70,7 @@ class ActionOnlyPolicyTests(unittest.TestCase):
             req=SimpleNamespace(pos=10, rope_pos=10),
             system_prefix=0, turn_kv_counts=[10], turn_rope_counts=[10], turn_mtp_counts=[1],
             total_turns=1, episode_turns=1, steps_since_thinking=120, last_request_ts=0.0,
+            reasoning_context=None,
         )
         seen = {}
         def fake_pf_dec(msgs, images, max_tokens, image_wh, force_thinking=False, action_only=False):

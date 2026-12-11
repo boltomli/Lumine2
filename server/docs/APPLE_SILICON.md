@@ -35,9 +35,16 @@ The same system prompt is prefilled **once**. The session keeps its KV cache acr
 
 ### Warmup
 
-The system prompt is around 1250 tokens and takes six to seven seconds to prefill on an M4 -- more than a whole turn is allowed to take. `--warmup-prompt-file` has the server prefill that prefix in the background while it starts, so the first request only has to prefill its frame (9.4s -> 3.5s).
+The system prompt is around 1250 tokens and takes six to seven seconds to prefill on an M4 -- more than a whole turn is allowed to take. The client therefore hands its prompt to the server **before the game starts** (`POST /warmup`), and the server prefills it while the game is not yet running. The first request then only has to prefill its frame (12.1s -> 4.5s).
 
-The prompt has to be the one the client sends, placeholders included; otherwise the session is rebuilt and the warmup is wasted.
+Two ways to get a warm prefix, and they need the same thing: the prompt has to be the one the client sends, byte for byte.
+
+- `POST /warmup` (what the game client does): the client sends the prompt it built, the server prefills it. This is the way that needs no files.
+- `--warmup-prompt-file` (what the server does at startup): the file has to hold the finished prompt. `python -m lumine2_client --dump-prompt /tmp/prompt.txt` writes exactly that file, placeholders filled and the cadence note appended.
+
+A prompt that does not match is not a warmup: the session is rebuilt on the first request and the prefill lands inside that action again.
+
+`POST /reset` forgets the conversation, not the standing instruction: a session that still holds nothing but the prefilled prompt keeps it, so the client can reset at startup without paying for the prefill twice.
 
 ---
 
@@ -81,12 +88,13 @@ That command already uses the puzzle-profile defaults. The rest:
 | `--window` | `slide` | What happens when the window outgrows its turns: `none` resets the session, `slide` drops the oldest turns' rows and keeps the recurrent state, `rebuild` rolls the recurrent state back and prefills the retained turns |
 | `--window-turns` | `16` | How many turns the window keeps. More turns means more of the agent's trial-and-error notes survive |
 | `--max-len` | `8192` | The KV capacity in tokens; it has to hold the system prompt plus the window |
+| `--max-output-tokens` | `256` | The server's own cap on one reply; a request may ask for less, never for more |
 | `--reasoning-temperature` / `--reasoning-top-p` | `1.0` / `0.95` | Sampling inside a thought |
 | `--action-temperature` / `--action-top-p` | `1.0` / `0.99` | Sampling of the action block |
 | `--no-reasoning` | off | Instant mode: actions only, no thought |
 | `--warmup-prompt-file` / `--warmup-instruction` | empty | The system prompt to prefill at startup |
 
-`/health` reports every setting that is in effect, and the client reads the mode from there.
+`/health` reports every setting that is in effect, and the client reads the mode from there. The mode, the sampling and the frame cap belong to the server; the client sends an observation and executes the action. The full split is in the [client and server contract](CONTRACT.md).
 
 ---
 
@@ -117,8 +125,10 @@ The CUDA server does not sample a whole turn with one setting: the thought uses 
 
 The thinking gate (`_ThinkingGate`) also guarantees two things:
 
-* the action block may not open inside a thought -- when the model wants to act, `<|thought_end|>` is forced first;
+* the action block may not open inside a thought -- when the model wants to act, `<|thought_end|>` is forced first, and the header is masked for as long as the thought lasts;
 * the action block's separators are masked inside a thought (the equivalent of the CUDA action grammar), otherwise a reply can turn into an action body without its header, which the client cannot parse.
+
+Masking the header is not just about the separators: without it the model can open a **second** action block inside a thought, and a reply with two action blocks is not an envelope the client can execute -- the turn would end in an error instead of an action. The mask is applied after the "does the model want to act?" decision, because a masked token is exactly the one the model can no longer pick.
 
 ---
 
@@ -139,7 +149,7 @@ Evicted rows **keep their absolute positions** (there is no reverse RoPE rotatio
 | The agent watches and never clicks | `reasoning_temperature` / `action_temperature` in `/health`; they have to be 1.0 -- greedy decoding is the root cause of this symptom |
 | The same action repeats | The sampling flags above, and whether the thought is always cut off by `--thinking-budget-tokens` |
 | A turn takes more than five seconds | `prefill_s` vs `decode_s` in `x_timing`: a large prefill means the frame is too big (`--frame-size`), a large decode means the thought is too long (`--thinking-budget-tokens`) |
-| The first turn is slow | The warmup did not match: `--warmup-instruction` has to equal the client's `--instruction` |
+| The first turn is slow | The warmup did not match: the prompt has to be the one the client sends. `POST /warmup` does that by itself; with `--warmup-prompt-file` the file has to hold the finished prompt |
 | The reply cannot be parsed | The `invalid reply` line in the server log; usually an unclosed thought or an action block without its header |
 | The server answers 500 | The raw reply in `[apple-server] invalid reply` in the log |
 

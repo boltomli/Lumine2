@@ -787,6 +787,8 @@ bash start.sh --no-reasoning \
 
 `--action-window-frames` 是上下文中的帧数上限（含当前帧），不是游戏测试总轮数；总轮数由 Client 的 `--max-steps` 控制。Instant 不接受 `--force-thinking-steps` 或 `--reasoning-history-rounds`。
 
+评测模式由服务端决定：Client 通过 `GET /health` 的 `reasoning` 字段跟随，不在请求里选择模式。完整的客户端/服务端分工见 [客户端与服务端契约](CONTRACT.zh-CN.md)。
+
 **更换端口或模型**：在上述命令末尾添加 `--port 8002`，并让 Client 的 API 地址使用同一端口。需要临时覆盖模型路径或上下文容量时：
 
 ```bash
@@ -871,9 +873,9 @@ bash start.sh --port 8002 --idle-reset-secs 3600
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">每次请求前重置会话，需要同时使用 --no-reasoning。</td>
     </tr>
     <tr>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">--kv-window N</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">MAX_<wbr>LEN (131072)</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">KV token 窗口；超过限制时移除最早的轮次。</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">--frame-size WxH</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">off</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">服务端接受的最大帧尺寸；更大的帧会在进入视觉编码器前被降采样。0 表示不限制。</td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">--run-note TEXT</code></td>

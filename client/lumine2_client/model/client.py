@@ -136,7 +136,15 @@ class ModelClient:
         return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
 
     def check_server_config(self, *, log_path):
-        """Validate server-owned context policy, select the mode, and log it."""
+        """Read the server-owned policy, select the mode, and log it.
+
+        Only the fields the client acts on are required: the mode
+        (``reasoning``) and, in reasoning mode, the number of thought rounds
+        the server keeps -- the prompt promises that number to the model.
+        Everything else the server reports is information: it is logged, not
+        depended on.  The server owns the mode, the window and the sampling
+        settings, so the client follows them instead of asserting them.
+        """
         health_url = self._service_route("/health")
         try:
             response = self._request("get", health_url, headers=self._authorization(), timeout=self.timeout)
@@ -152,19 +160,20 @@ class ModelClient:
             raise RuntimeError("Server /health must expose a boolean \"reasoning\" "
                                "(start the server with --reasoning or --no-reasoning)")
         mode = MODES[reasoning]
-        required = ["reasoning", "force_thinking_steps", "action_window_frames", "max_len"]
+        required = ["reasoning"]
         if reasoning:
             required.append("reasoning_history_rounds")
         missing = [key for key in required if key not in health]
         if missing:
             raise RuntimeError(f"Server /health must expose {', '.join(missing)} in {mode} mode")
         config = {key: health[key] for key in required}
-        if type(config["force_thinking_steps"]) is not int:
-            raise RuntimeError("Server /health must expose integer force_thinking_steps")
         if reasoning:
             rounds = config["reasoning_history_rounds"]
             if type(rounds) is not int or rounds < 0:
                 raise RuntimeError("Server /health must expose reasoning_history_rounds >= 0")
+        for key in ("force_thinking_steps", "action_window_frames", "max_len"):
+            if key in health:
+                config[key] = health[key]
         sampling_keys = ["action_temperature", "action_top_p"]
         if reasoning:
             sampling_keys = ["reasoning_temperature", "reasoning_top_p", *sampling_keys]
@@ -198,6 +207,32 @@ class ModelClient:
         except requests.RequestException as exc:
             raise RuntimeError(f"Server reset failed: {exc}") from exc
 
+    def warmup(self, system_prompt: str) -> bool:
+        """Ask the server to prefill this client's system prompt.
+
+        The prompt belongs to the client -- it decides what the model is told
+        -- but the prefill is the server's job: it is the one that owns the
+        model, and doing it before the first action keeps the prefill out of
+        that action, which has to fit into the same budget as the ones after
+        it.
+
+        Returns whether the server took it.  A server without a warmup route
+        (the CUDA one) simply does not offer it.
+        """
+        url = self._service_route("/warmup")
+        payload = orjson.dumps({"system": system_prompt})
+        headers = {"Content-Type": "application/json", **self._authorization()}
+        try:
+            response = self._request("post", url, data=payload, headers=headers, timeout=self.timeout)
+            response.raise_for_status()
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 404:
+                return False
+            raise RuntimeError(f"Server warmup failed: {exc}") from exc
+        except requests.RequestException as exc:
+            raise RuntimeError(f"Server warmup failed: {exc}") from exc
+        return True
+
 
     def complete(self, messages: list, model=None, *, observation_index=None) -> str:
         from time import perf_counter, time as wall_time
@@ -212,16 +247,14 @@ class ModelClient:
         }
         headers = {"Content-Type": "application/json", **self._authorization()}
         if self.reasoning_history:
-            payload["include_reasoning_context"] = True
             if observation_index is not None:
                 # The server keeps this field in its history, so logged
                 # reasoning rounds can be matched to locally saved frames.
                 payload["messages"] = [dict(message) for message in messages]
                 payload["messages"][-1]["observation_index"] = observation_index
-        else:
-            # Instant mode: the server forces <|action_start|> and masks all
-            # thought markers (action_only_v1), so replies are actions only.
-            payload["action_only"] = True
+        # The mode, the sampling and the action-only policy belong to the
+        # server, so the request does not carry them: the client follows
+        # /health and sends an observation, the server returns a decision.
         encode_started = perf_counter()
         encoded_payload = orjson.dumps(payload)
         encode_ms = (perf_counter() - encode_started) * 1000
@@ -283,8 +316,9 @@ class ModelClient:
         if not self.reasoning_history:
             # Instant mode: the server owns the sliding window; nothing to track here.
             return content
-        # The server returns the sparse reasoning prefix it actually used, as
-        # text with image_ref placeholders; images live in the observation log.
+        # In reasoning mode the server always returns the sparse reasoning
+        # prefix it actually used, as text with image_ref placeholders; the
+        # images live in the observation log.
         context = body.get("reasoning_context")
         if not isinstance(context, dict) or not isinstance(context.get("history"), list):
             raise RuntimeError("Server must return reasoning_context.history in reasoning mode")

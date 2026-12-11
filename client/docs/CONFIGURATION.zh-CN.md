@@ -220,6 +220,11 @@
       <td valign="top" style="overflow-wrap: anywhere;">关闭</td>
     </tr>
     <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--dump-prompt</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">把本次运行会发送的系统提示词原样写入指定文件后退出。服务端可以用 <code>--warmup-prompt-file</code> 预填这份文件，让第一个动作不用替提示词预填买单。客户端启动时本来就会把自己的提示词交给服务端，所以只有服务端侧预热才需要它</td>
+      <td valign="top" style="overflow-wrap: anywhere;">—</td>
+    </tr>
+    <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>--user-mouse-pause-ms</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">可选：检测到用户物理移动/点击鼠标后暂停代理 N 毫秒（忽略程序注入的 <code>SendInput</code>）；<code>0</code> 表示禁用，启用时推荐 <code>750</code>。仅限 Windows</td>
       <td valign="top" style="overflow-wrap: anywhere;"><code>0</code></td>
@@ -317,9 +322,9 @@ Adaptive Thinking：需要重新规划时输出思考与动作，其他帧只输
 
 **Instant**
 
-只输出动作，不保留历史思考。服务端按 `action_window_frames` 维护最近帧的滑动窗口，满了就淘汰最旧的一帧。请求带 `action_only: true`，由服务端在解码时禁止思考标记，保证只输出动作。
+只输出动作，不保留历史思考。服务端按 `action_window_frames` 维护最近帧的滑动窗口，满了就淘汰最旧的一帧。由服务端在解码时禁止思考标记，保证只输出动作。
 
-两种模式下 `/health` 都需要提供 `reasoning`、`force_thinking_steps`、`action_window_frames` 和 `max_len`；Reasoning 模式还需要 `reasoning_history_rounds`。配置不符合要求时会在启动时直接报错。
+客户端是跟随服务端的，不是配置服务端：它发送系统提示词与当前帧，并执行回复给出的动作。两种模式下 `/health` 都需要提供 `reasoning`，Reasoning 模式还需要 `reasoning_history_rounds`——这是客户端真正会用的字段。服务端回报的其余内容（`force_thinking_steps`、`action_window_frames`、`max_len`、采样参数）只记录、不强制。缺少必需字段时会在启动时直接报错。完整分工见[客户端与服务端契约](../../server/docs/CONTRACT.zh-CN.md)。
 
 <a id="prompts"></a>
 

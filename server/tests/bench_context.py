@@ -25,7 +25,6 @@ def main():
 
     server._reasoning = False
     server._idle_secs = 0
-    server._kv_window = config.get_int("MAX_LEN")
     frame = io.BytesIO()
     with Image.open(ROOT / "tests/test_data/screenshots/room.png") as image:
         image.convert("RGB").resize((1280, 720)).save(frame, "JPEG", quality=85)
@@ -54,7 +53,7 @@ def main():
                               generated=timing["n_generated"],
                               peak_MiB=round(torch.cuda.max_memory_allocated() / 2**20))),
               flush=True)
-        if after >= server._kv_window - 2048:
+        if after >= config.get_int("MAX_LEN") - 2048:
             return
     raise RuntimeError("Did not reach the requested cache depth")
 

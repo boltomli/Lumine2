@@ -44,7 +44,7 @@ print(json.load(urllib.request.urlopen(request))["choices"][0]["message"]["conte
 <|thought_start|>…<|thought_end|><|action_start|>dx dy wheel<|action_sep|>keys<|action_sep|>…<|action_sep|>keys<|action_end|>
 ```
 
-`dx dy wheel` 表示六个时间片内的鼠标总位移，每个时间片列出保持按下的按键。`sash.protocol.action_validation.parse_output(reply)` 返回 `(thought, actions)`；回复格式不合法时抛出 `ValueError`。
+`dx dy wheel` 表示六个时间片内的鼠标总位移，每个时间片列出保持按下的按键。服务端用 `sash.protocol.action_validation.validate_action_reply(reply)` 校验这个包络，不会发布客户端执行不了的回复；拆分工件与按键由客户端完成。完整分工见[客户端与服务端契约](CONTRACT.zh-CN.md)。
 
 ## 3. 管理会话
 
@@ -56,11 +56,15 @@ print(json.load(urllib.request.urlopen(request))["choices"][0]["message"]["conte
 | 接口 / 字段 | 说明 |
 |---|---|
 | `POST /v1/chat/completions` | OpenAI 风格的对话补全；`stream: true` 使用 SSE，但会先校验完整轮次再发送内容 |
-| `max_tokens` / `max_completion_tokens` | 输出 token 预算，默认 512 |
-| `action_only` | 设为 `true` 时，本次请求跳过思考；`--no-reasoning` 模式下始终启用 |
-| `include_reasoning_context` | 设为 `true` 时，响应包含保留的思考历史；仅用于思考模式 |
+| `max_tokens` / `max_completion_tokens` | 输出 token 预算；服务端会按自己的上限夹紧 |
+| `action_only` | 可选；必须与服务端模式一致，否则返回 HTTP 400。模式由 `GET /health` 决定 |
 | `POST /reset` | 清空当前会话 |
+| `POST /warmup` | 仅 Apple Silicon：预填客户端的系统提示词，让第一个动作不用为此买单 |
 | `GET /health` | 查看引擎、模式、缓存与内核状态 |
+
+思考模式的响应一定包含 `reasoning_context`：服务端实际使用的稀疏前缀，图像用
+`image_ref` 占位符代替 base64。客户端要靠它把日志与保存的帧对上，所以它是必需的，
+不需要每轮单独请求。
 
 `/health` 与启动日志报告 HTTP 服务所在的推理进程（`tp_rank`）使用的显卡，包括 `gpu`（名称）、`gpu_device_index`（进程内 CUDA 或 HIP 设备编号）、`gpu_uuid` 和 `gpu_pci_address`（PCI 域、总线和设备槽位）。运行时未提供 UUID 或 PCI 地址时，对应字段为 `null`。
 

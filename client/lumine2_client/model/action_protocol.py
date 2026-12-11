@@ -1,11 +1,20 @@
-"""Shared model action protocol for all game evaluators (no runtime dependencies)."""
+"""The action protocol, as the client executes it (no runtime dependencies).
+
+This module is the normative half of the protocol: the server validates a
+reply against the same envelope (its copy lives in
+``server/sash/protocol/action_validation.py``), but only the client splits the
+batch totals over the frames and presses the keys.  The two packages are
+installed separately and cannot import each other, so the copy is kept honest
+by ``server/tests/test_protocol_parity.py``.
+
+Timing contract shared with every prompt in prompts: the model sees
+one frame every 1 / OBS_FPS seconds (200 ms) and answers with NUM_CHUNK action
+slices of 1 / ACTION_FPS seconds (33 ms) each. Change the prompts together
+with these values.
+"""
 
 import re
 
-# Timing contract shared with every prompt in prompts: the model sees
-# one frame every 1 / OBS_FPS seconds (200 ms) and answers with NUM_CHUNK action
-# slices of 1 / ACTION_FPS seconds (33 ms) each. Change the prompts together
-# with these values.
 OBS_FPS = 5
 ACTION_FPS = 30
 NUM_CHUNK = ACTION_FPS // OBS_FPS
@@ -140,6 +149,9 @@ MAX_WHEEL_DELTA = 120
 _START = "<|action_start|>"
 _SEPARATOR = "<|action_sep|>"
 _END = "<|action_end|>"
+# The chat envelope, not part of the action protocol.  A server that publishes
+# it anyway must not cost the client its turn.
+_IM_END = "<|im_end|>"
 _INTEGER = re.compile(r"[+-]?[0-9]+\Z")
 _KEY_NAMES = {name.casefold(): canonical for name, canonical in FORMAT_MAPPING.items()}
 _KEY_NAMES.update({canonical.casefold(): canonical for canonical in FORMAT_MAPPING.values()})
@@ -194,6 +206,7 @@ def parse_output(raw_string):
     """
     if not isinstance(raw_string, str):
         raise ValueError("Model output must be a string")
+    raw_string = raw_string.removesuffix(_IM_END)
     if raw_string.count(_START) != 1 or raw_string.count(_END) != 1:
         raise ValueError("Model output must contain exactly one complete action block")
     thought, _, remainder = raw_string.partition(_START)

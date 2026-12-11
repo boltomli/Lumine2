@@ -44,7 +44,7 @@ A reply contains an optional thought followed by one action covering **six 33 ms
 <|thought_start|>…<|thought_end|><|action_start|>dx dy wheel<|action_sep|>keys<|action_sep|>…<|action_sep|>keys<|action_end|>
 ```
 
-`dx dy wheel` is the total mouse movement over the six slices; each slice lists the keys held. `sash.protocol.action_validation.parse_output(reply)` returns `(thought, actions)` or raises `ValueError` for an invalid reply.
+`dx dy wheel` is the total mouse movement over the six slices; each slice lists the keys held. The server validates that envelope with `sash.protocol.action_validation.validate_action_reply(reply)` and never publishes a reply it cannot execute; the client splits the totals over the frames and presses the keys. The full split of duties is in the [client and server contract](CONTRACT.md).
 
 ## 3. Manage the Session
 
@@ -56,11 +56,16 @@ A changed system prompt, `POST /reset`, or 10 seconds of inactivity by default s
 | Endpoint / field | Meaning |
 |---|---|
 | `POST /v1/chat/completions` | OpenAI-style chat completion; `stream: true` returns SSE after the entire turn has been validated |
-| `max_tokens` / `max_completion_tokens` | Output budget; default 512 |
-| `action_only` | `true` skips thinking for this request; always on with `--no-reasoning` |
-| `include_reasoning_context` | `true` includes the retained reasoning history in the response; reasoning mode only |
-| `POST /reset` | Drop the session |
+| `max_tokens` / `max_completion_tokens` | Output budget; the server clamps it to its own cap |
+| `action_only` | Optional; must agree with the server's mode, otherwise HTTP 400. The mode comes from `GET /health` |
+| `POST /reset` | Drop the conversation |
+| `POST /warmup` | Apple Silicon only: prefill the client's system prompt, so the first action does not pay for it |
 | `GET /health` | Engine, mode, cache and kernel status |
+
+In reasoning mode the response always carries `reasoning_context`: the sparse
+prefix the server actually used, with `image_ref` placeholders instead of
+base64 frames. The client needs it to line its logs up with the frames it
+saved, so it is not optional and not requested per turn.
 
 For the rank serving the HTTP API (`tp_rank`), `/health` and the startup log report `gpu` (name), `gpu_device_index` (process-local CUDA or HIP index), `gpu_uuid`, and `gpu_pci_address` (PCI domain, bus and slot). The UUID and PCI address can be `null` when the runtime does not provide them.
 

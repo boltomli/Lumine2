@@ -35,9 +35,19 @@
 
 ### 预热（warmup）
 
-系统提示约 1250 token，在 M4 上灌一次要 6～7 秒——比一整轮允许的时间还多。`--warmup-prompt-file` 让服务端在启动时后台把这段前缀灌好，第一个请求就只需要灌新的一帧（9.4s → 3.5s）。
+系统提示约 1250 token，在 M4 上灌一次要 6～7 秒——比一整轮允许的时间还多。所以客户端在**游戏开始前**把提示词交给服务端（`POST /warmup`），服务端趁游戏还没开始把它灌好，第一个请求就只需要灌新的一帧（12.1s → 4.5s）。
 
-前提是预热用的提示词和客户端发的一致（占位符也要填成一样的），否则服务端会重建会话、预热白做。
+拿到热前缀有两条路，要求是一样的：提示词必须和客户端发的一模一样。
+
+- `POST /warmup`（游戏客户端走这条）：客户端把自己拼好的提示词发过去，服务端负责灌。不用管文件。
+- `--warmup-prompt-file`（服务端启动时走这条）：文件里必须是**拼好的**提示词。
+  `python -m lumine2_client --dump-prompt /tmp/prompt.txt` 写出的就是这份文件——占位符
+  已填、节奏说明已追加。
+
+提示词对不上就不算预热：服务端会在第一个请求时重建会话，预填又落回那个动作里。
+
+`POST /reset` 丢弃的是对话，不是长期指令：只装了预填提示词的会话会保留它，所以客户端
+启动时那一次重置不会把预填又付一遍。
 
 ---
 
@@ -81,12 +91,13 @@ python tools/apple_server.py --model ../models/Lumine2-int4 --port 8081 \
 | `--window` | `slide` | 窗口满了怎么办：`none` 重置会话；`slide` 丢掉最旧几轮的行、保留递归状态；`rebuild` 回滚递归状态并重灌保留的轮次 |
 | `--window-turns` | `16` | 窗口保留多少轮。轮数越多，智能体能记住的「试错记录」越多 |
 | `--max-len` | `8192` | KV 容量上限（token）。必须装得下系统提示 + 窗口里的轮次 |
+| `--max-output-tokens` | `256` | 服务端对单次回复的上限；请求可以要更少，不能要更多 |
 | `--reasoning-temperature` / `--reasoning-top-p` | `1.0` / `0.95` | 思考段的采样 |
 | `--action-temperature` / `--action-top-p` | `1.0` / `0.99` | 动作段的采样 |
 | `--no-reasoning` | 关 | 即时模式：只出动作，不思考 |
 | `--warmup-prompt-file` / `--warmup-instruction` | 空 | 启动时预填的系统提示 |
 
-`/health` 会报告当前生效的全部参数，客户端也从那里读模式。
+`/health` 会报告当前生效的全部参数，客户端也从那里读模式。模式、采样与帧上限都归服务端，客户端只负责送观察和执行动作。完整分工见[客户端与服务端契约](CONTRACT.zh-CN.md)。
 
 ---
 
@@ -117,8 +128,12 @@ CUDA 服务端不是用一套参数采样整轮：思考段用 reasoning 的温�
 
 思考门（`_ThinkingGate`）另外保证两件事：
 
-* 思考未闭合时不允许打开动作块——模型想动手时，先强制写 `<|thought_end|>`；
+* 思考未闭合时不允许打开动作块——模型想动手时，先强制写 `<|thought_end|>`，并且在思考持续期间把动作块的开头屏蔽掉；
 * 思考态里屏蔽 `<|action_sep|>` / `<|action_end|>`（CUDA 动作语法约束的等价物），否则会出现「有内容没动作头」的回复，客户端解析不了。
+
+屏蔽动作块的开头不只是为了分隔符：不屏蔽的话，模型可能在思考里打开**第二个**动作块，
+而带两个动作块的回复不是客户端能执行的动作包络——那一轮会以报错收场，而不是给出一个动作。
+屏蔽发生在「模型是否想动手」这个判断之后，因为被屏蔽的 token 恰好是模型再也选不到的那个。
 
 ---
 
@@ -139,7 +154,7 @@ CUDA 服务端不是用一套参数采样整轮：思考段用 reasoning 的温�
 | 智能体只看不点 | `/health` 的 `reasoning_temperature` / `action_temperature` 是否为 1.0；贪心解码是这个症状的根因 |
 | 动作一直重复 | 采样参数同上；另外看思考是否总被 `--thinking-budget-tokens` 截断 |
 | 每轮超过 5 秒 | `x_timing` 里的 `prefill_s` vs `decode_s`：prefill 大是帧太大（`--frame-size`），decode 大是思考太长（`--thinking-budget-tokens`） |
-| 首轮特别慢 | 预热没生效：`--warmup-instruction` 和客户端的 `--instruction` 必须一致 |
+| 首轮特别慢 | 预热没生效：提示词必须和客户端发的一模一样。`POST /warmup` 自己就保证了；用 `--warmup-prompt-file` 时文件里得是拼好的提示词 |
 | 回复解析失败 | 服务端日志里的 `invalid reply`；多为思考未闭合或动作块缺头 |
 | 服务端 500 | 看 `/tmp/apple_server_puzzle.log` 里 `[apple-server] invalid reply` 的原文 |
 

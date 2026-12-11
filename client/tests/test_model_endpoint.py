@@ -6,6 +6,9 @@ from threading import Thread
 import unittest
 from unittest.mock import patch
 
+import orjson
+import requests
+
 from lumine2_client.cli import parse_args
 from lumine2_client.model.client import ModelClient, make_model_client, normalize_endpoint
 from lumine2_client.model.inference import error_details
@@ -122,6 +125,77 @@ class ModelEndpointTests(unittest.TestCase):
                                         ("POST", "/mounted/reset", "Bearer test-key"),
                                         ("POST", "/mounted/chat/completions", "Bearer test-key")])
         self.assertEqual([], redirected_calls)
+
+    def test_health_needs_only_the_fields_the_client_uses(self):
+        # The mode and the number of thought rounds are the client's business;
+        # everything else the server reports is information.
+        health = {"reasoning": True, "reasoning_history_rounds": 6}
+        with TemporaryDirectory() as directory:
+            with make_model_client(endpoint="http://127.0.0.1:8765") as client, patch.object(client, "_request") as request:
+                request.return_value.json.return_value = health
+                config = client.check_server_config(log_path=Path(directory) / "client")
+                self.assertEqual(config["reasoning"], True)
+                self.assertEqual(config["reasoning_history_rounds"], 6)
+                self.assertEqual(client.mode, "reasoning")
+
+    def test_reasoning_mode_needs_the_history_rounds(self):
+        health = {"reasoning": True}
+        with TemporaryDirectory() as directory:
+            with make_model_client(endpoint="http://127.0.0.1:8765") as client, patch.object(client, "_request") as request:
+                request.return_value.json.return_value = health
+                with self.assertRaisesRegex(RuntimeError, "reasoning_history_rounds"):
+                    client.check_server_config(log_path=Path(directory) / "client")
+
+    def test_the_request_carries_an_observation_not_a_mode(self):
+        # The server owns the mode, the sampling and the action-only policy,
+        # so the request does not get to choose them.
+        for reasoning in (True, False):
+            with self.subTest(reasoning=reasoning):
+                with make_model_client(endpoint="http://127.0.0.1:8765") as client:
+                    client.server_reasoning = reasoning
+                    sent = {}
+
+                    def fake_request(method, url, **kwargs):
+                        sent.update(orjson.loads(kwargs["data"]))
+                        return type("Resp", (), {
+                            "raise_for_status": lambda self: None,
+                            "content": orjson.dumps({
+                                "choices": [{"message": {"content": "<|action_start|>0 0 0<|action_end|>"}}],
+                                **({"reasoning_context": {"history": []}} if reasoning else {}),
+                            }),
+                            "headers": {},
+                        })()
+
+                    with patch.object(client, "_request", side_effect=fake_request):
+                        client.complete([{"role": "system", "content": "sys"},
+                                         {"role": "user", "content": []}],
+                                        observation_index=7)
+                    self.assertNotIn("action_only", sent)
+                    self.assertNotIn("include_reasoning_context", sent)
+                    self.assertEqual(sent["model"], "Lumine2")
+                    self.assertFalse(sent["stream"])
+                    if reasoning:
+                        self.assertEqual(sent["messages"][-1]["observation_index"], 7)
+
+    def test_warmup_is_optional_and_never_breaks_the_run(self):
+        # The prompt belongs to the client, the prefill to the server.  A
+        # server without a warmup route (the CUDA one) simply does not offer
+        # it -- the client carries on.
+        with make_model_client(endpoint="http://127.0.0.1:8765") as client:
+            with patch.object(client, "_request") as request:
+                request.return_value.raise_for_status.return_value = None
+                self.assertTrue(client.warmup("the system prompt"))
+                request.assert_called_once()
+                self.assertEqual(request.call_args.args[1], "http://127.0.0.1:8765/warmup")
+                self.assertEqual(orjson.loads(request.call_args.kwargs["data"]),
+                                 {"system": "the system prompt"})
+
+            missing = type("Resp", (), {
+                "raise_for_status": lambda self: (_ for _ in ()).throw(
+                    requests.HTTPError(response=type("R", (), {"status_code": 404})())),
+            })()
+            with patch.object(client, "_request", return_value=missing):
+                self.assertFalse(client.warmup("the system prompt"))
 
     def serve(self, respond):
         class Handler(BaseHTTPRequestHandler):

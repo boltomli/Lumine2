@@ -787,6 +787,8 @@ Generate actions only, using action sampling settings. Retain the latest 135 fra
 
 `--action-window-frames` limits context frames, including the current one; it does not set the total test length. Use Client’s `--max-steps` for that. Instant does not accept `--force-thinking-steps` or `--reasoning-history-rounds`.
 
+The evaluation mode belongs to the server: Client follows the `reasoning` field of `GET /health` instead of choosing the mode in the request. The full client/server split is in [Client and server contract](CONTRACT.md).
+
 **Change the port or model**: append `--port 8002` to either command and match that port in Client’s API URL. To override the model path or context capacity for one launch:
 
 ```bash
@@ -871,9 +873,9 @@ bash start.sh --port 8002 --idle-reset-secs 3600
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Reset the session before every request. Requires --no-reasoning.</td>
     </tr>
     <tr>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">--kv-window N</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">MAX_<wbr>LEN (131072)</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">KV token window; evict the oldest turns when it is exceeded.</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">--frame-size WxH</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">off</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Largest frame the server accepts; bigger frames are downscaled before the vision encoder sees them. 0 disables the cap.</td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">--run-note TEXT</code></td>

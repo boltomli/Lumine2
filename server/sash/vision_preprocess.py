@@ -21,16 +21,43 @@ from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize 
 HAS_TORCHVISION_JPEG: bool = _tv_decode_jpeg is not None
 
 
+def _resize_bicubic(image_processor, t: torch.Tensor, height: int, width: int) -> torch.Tensor:
+    """Bicubic resize on CPU, through the checkpoint's own processor when possible."""
+    try:
+        return image_processor.resize(
+            image=t,
+            size=SizeDict(height=height, width=width),
+            resample=image_processor.resample,
+        )
+    except TypeError:
+        import torchvision.transforms.functional as _tvf
+
+        return _tvf.resize(
+            t,
+            [height, width],
+            interpolation=_tvf.InterpolationMode.BICUBIC,
+            antialias=True,
+        )
+
+
 def decode_and_resize_cpu(
     raw: bytes,
     is_jpeg: bool,
     image_processor,
+    *,
+    max_frame_size: tuple[int, int] | None = None,
 ) -> tuple[torch.Tensor, int, int, tuple[int, int]]:
     """Decode raw image bytes on CPU and bicubic-resize with the checkpoint processor.
 
     Interpolation stays on CPU because torchvision's CPU and CUDA bicubic kernels
     differ slightly, which is amplified by the FP8 activation path.
-    Returns ``(t_cpu, rh, rw, (orig_w, orig_h))``.
+    Returns ``(t_cpu, rh, rw, (eff_w, eff_h))`` -- the last pair is the size
+    the vision encoder saw, after the optional cap.
+
+    ``max_frame_size`` caps the source frame before it is resized to the patch
+    grid: the frame is the largest part of a turn, so the server -- which owns
+    the per-reply time budget -- may refuse a frame bigger than its budget can
+    afford.  ``None`` (the default) leaves the pixels untouched.
     """
     t = None
     if is_jpeg and _tv_decode_jpeg is not None:
@@ -42,6 +69,15 @@ def decode_and_resize_cpu(
         t = torch.from_numpy(np.asarray(pil)).permute(2, 0, 1).unsqueeze(0)
 
     h, w = t.shape[-2:]
+    if max_frame_size is not None:
+        max_w, max_h = max_frame_size
+        if w > max_w or h > max_h:
+            scale = min(max_w / max(w, 1), max_h / max(h, 1))
+            new_w = max(1, int(round(w * scale)))
+            new_h = max(1, int(round(h * scale)))
+            t = _resize_bicubic(image_processor, t, new_h, new_w)
+            h, w = new_h, new_w
+
     ps, ms = image_processor.patch_size, image_processor.merge_size
     rh, rw = _smart_resize(
         h,
@@ -50,21 +86,7 @@ def decode_and_resize_cpu(
         min_pixels=image_processor.size["shortest_edge"],
         max_pixels=image_processor.size["longest_edge"],
     )
-    try:
-        t_cpu = image_processor.resize(
-            image=t,
-            size=SizeDict(height=rh, width=rw),
-            resample=image_processor.resample,
-        )
-    except TypeError:
-        import torchvision.transforms.functional as _tvf
-
-        t_cpu = _tvf.resize(
-            t,
-            [rh, rw],
-            interpolation=_tvf.InterpolationMode.BICUBIC,
-            antialias=True,
-        )
+    t_cpu = _resize_bicubic(image_processor, t, rh, rw)
     return t_cpu, int(rh), int(rw), (int(w), int(h))
 
 
@@ -76,6 +98,7 @@ def preprocess_image(
     dtype: torch.dtype,
     *,
     predecoded: tuple[torch.Tensor, int, int] | None = None,
+    max_frame_size: tuple[int, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, int, int]:
     """Preprocess one frame into ``(pixel_values, grid_thw_cpu, nH, nW)``.
 
@@ -85,7 +108,8 @@ def preprocess_image(
     if predecoded is not None:
         t, rh, rw = predecoded
     else:
-        t, rh, rw, _ = decode_and_resize_cpu(raw, is_jpeg, image_processor)
+        t, rh, rw, _ = decode_and_resize_cpu(raw, is_jpeg, image_processor,
+                                              max_frame_size=max_frame_size)
 
     ps = image_processor.patch_size
     ms = image_processor.merge_size

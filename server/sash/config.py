@@ -522,9 +522,10 @@ _DOC_CLI_FLAGS = (
     ("--stateless", "off",
      "Reset the session before every request. Requires --no-reasoning.",
      "每次请求前重置会话，需要同时使用 --no-reasoning。"),
-    ("--kv-window N", "MAX_LEN (131072)",
-     "KV token window; evict the oldest turns when it is exceeded.",
-     "KV token 窗口；超过限制时移除最早的轮次。"),
+    ("--frame-size WxH", "off",
+     "Largest frame the server accepts; bigger frames are downscaled before "
+     "the vision encoder sees them. 0 disables the cap.",
+     "服务端接受的最大帧尺寸；更大的帧会在进入视觉编码器前被降采样。0 表示不限制。"),
     ("--run-note TEXT", "\"\"",
      "Free-text label recorded in the startup log.", "写入启动日志的自定义标签。"),
     ("--help / -h", "—", "Show command-line help and exit.", "显示命令行帮助并退出。"),
@@ -562,6 +563,8 @@ bash start.sh --no-reasoning \
 
 `--action-window-frames` 是上下文中的帧数上限（含当前帧），不是游戏测试总轮数；总轮数由 Client 的 `--max-steps` 控制。Instant 不接受 `--force-thinking-steps` 或 `--reasoning-history-rounds`。
 
+评测模式由服务端决定：Client 通过 `GET /health` 的 `reasoning` 字段跟随，不在请求里选择模式。完整的客户端/服务端分工见 [客户端与服务端契约](CONTRACT.zh-CN.md)。
+
 **更换端口或模型**：在上述命令末尾添加 `--port 8002`，并让 Client 的 API 地址使用同一端口。需要临时覆盖模型路径或上下文容量时：
 
 ```bash
@@ -598,6 +601,8 @@ bash start.sh --no-reasoning \
 Generate actions only, using action sampling settings. Retain the latest 135 frames and slide out older ones. Thought sampling settings do not participate in generation in this mode.
 
 `--action-window-frames` limits context frames, including the current one; it does not set the total test length. Use Client’s `--max-steps` for that. Instant does not accept `--force-thinking-steps` or `--reasoning-history-rounds`.
+
+The evaluation mode belongs to the server: Client follows the `reasoning` field of `GET /health` instead of choosing the mode in the request. The full client/server split is in [Client and server contract](CONTRACT.md).
 
 **Change the port or model**: append `--port 8002` to either command and match that port in Client’s API URL. To override the model path or context capacity for one launch:
 

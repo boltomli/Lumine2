@@ -504,10 +504,11 @@ class ActionRetryTests(unittest.TestCase):
 
     def test_max_tokens_1_short_circuits_retries_and_preserves_clean_next_turn(self):
         """max_tokens=1 (normal & action_only) must not return HTTP 500 or corrupt the next turn."""
-        for mode_name, action_only, first_reply, force_thought in (
-            ("normal_action", False, "<|action_start|>", False),
-            ("normal_guarded_thought", False, "<|thought_start|>", True),
-            ("action_only", True, "<|action_start|>", True),
+        for mode_name, reasoning, action_only, first_reply, force_thought in (
+            ("normal_action", True, False, "<|action_start|>", False),
+            ("normal_guarded_thought", True, False, "<|thought_start|>", True),
+            # The action-only decode path belongs to the server's instant mode.
+            ("action_only", False, True, "<|action_start|>", True),
         ):
             with self.subTest(mode=mode_name):
                 tok = _ProtocolTokenizer()
@@ -610,8 +611,9 @@ class ActionRetryTests(unittest.TestCase):
                 ns.update({
                     "_state": state, "_executor": ex, "_ev": _ev,
                     "_processor": SimpleNamespace(tokenizer=tok),
-                    # Reasoning mode, with action_only chosen per request.
-                    "_reasoning": True,
+                    # The mode is server-owned: reasoning thinks, instant
+                    # decodes actions only.
+                    "_reasoning": reasoning,
                     "_reasoning_messages": lambda m: m,
                     "_prefill_reasoning": lambda m, ids, pv, thw: ex.prefill(
                         state.req, ids, pixel_values=pv, grid_thw=thw),

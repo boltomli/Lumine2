@@ -30,6 +30,10 @@ def parse_args(argv=None):
                              "an X11 window id on Linux (decimal or 0x hex); process_name in "
                              "config.json is ignored")
     parser.add_argument("--game", help="Prompt name in prompts/games/; omit to choose interactively")
+    parser.add_argument("--dump-prompt", metavar="PATH",
+                        help="Write the exact system prompt this run would send to PATH and exit. "
+                             "Give that file to the server's --warmup-prompt-file and it can "
+                             "prefill the prefix before the first action instead of inside it")
     parser.add_argument("--start-delay", type=float, default=5,
                         help="Seconds before focusing/controlling the game (default: %(default)s)")
     parser.add_argument("--monitor-index", type=int, default=1)
@@ -291,7 +295,6 @@ def run_evaluation(run_loop, argv=None):
     apply_config(args, games)
     print(f"Instruction: {args.instruction}", flush=True)
     print(f"Keys released at batch handoff: {', '.join(sorted(args.handoff_release_keys)) or '(none)'}", flush=True)
-    from lumine2_client.env.game_env import CAPTURE_BEFORE_COUNTDOWN, GeneralGameEnv
     from lumine2_client.model.client import make_model_client
     from lumine2_client.model.inference import set_target_frame_size
     resolved_size = set_target_frame_size(args.frame_size)
@@ -319,7 +322,24 @@ def run_evaluation(run_loop, argv=None):
                 system_prompt += "\n\n" + note
                 print(f"Cadence: {cadence_summary(args.step_interval, prompt_language(args.game))}.",
                       flush=True)
+            if args.dump_prompt:
+                # The prompt belongs to the client; the server may prefill it.
+                # Handing it over as a file lets the server warm the prefix up
+                # before the first action, instead of inside it.
+                dump_path = Path(args.dump_prompt)
+                dump_path.parent.mkdir(parents=True, exist_ok=True)
+                dump_path.write_text(system_prompt, encoding="utf-8")
+                print(f"System prompt written to {dump_path.resolve()}", flush=True)
+                return
+            # The server prefills the prompt before the first action, so the
+            # prefill does not land inside that action.
+            if client.warmup(system_prompt):
+                print("System prompt prefilled on the server.", flush=True)
             model = InterruptibleModel(client, stop)
+            # The capture stack is only needed for the game itself; --dump-prompt
+            # stops before it, so exporting a prompt needs no capture stack.
+            from lumine2_client.env.game_env import CAPTURE_BEFORE_COUNTDOWN, GeneralGameEnv
+
             # Reset before the countdown so server setup cannot consume switch time.
             model.reset()
 

@@ -1,9 +1,25 @@
-"""Shared action protocol validation (zero runtime dependencies)."""
+"""Server-side validation of the action protocol (zero runtime dependencies).
+
+The action protocol is a wire format shared by the server and the game client.
+This module is the server's half of it: it decides whether a reply is an
+envelope the client can execute.  It deliberately does *not* interpret the
+action -- the mouse numbers are batch totals, and splitting them over the six
+frames is the client's job, because the client is what presses the keys.  The
+server only checks the shape, the ranges and the key names.
+
+The client carries its own copy of these tables
+(``client/lumine2_client/model/action_protocol.py``).  The two packages are
+installed separately and cannot import each other, so the copy is kept honest
+by ``server/tests/test_protocol_parity.py`` instead of by a shared import.
+
+See ``server/docs/CONTRACT.md`` for the full client/server split.
+"""
 
 import re
 
 from sash.special_tokens import ACTION_END, ACTION_SEP, ACTION_START, IM_END, THOUGHT_END, THOUGHT_START
 
+# Frames per action batch.  The client executes one action slice per frame.
 NUM_CHUNK = 6
 
 
@@ -100,13 +116,6 @@ FORMAT_MAPPING = {
 }
 
 
-def split_scroll(wheel, chunk_count):
-    """Distribute discrete wheel clicks without dropping fractional chunks."""
-    clicks, remainder = divmod(abs(wheel), chunk_count)
-    direction = 1 if wheel >= 0 else -1
-    return [direction * (clicks + (index < remainder)) for index in range(chunk_count)]
-
-
 def _strip_qwen_thinking(text):
     """Remove native thinking tags from a custom-protocol reply."""
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
@@ -139,12 +148,6 @@ def _mouse_components(text, *, max_mouse_delta=MAX_MOUSE_DELTA, max_wheel_delta=
     return values
 
 
-def _mouse_slices(values, movement_chunks, scroll_chunks):
-    mouse_xy = tuple((1 if value >= 0 else -1) * (abs(value) // movement_chunks)
-                     for value in values[:2])
-    return [(*mouse_xy, scroll) for scroll in split_scroll(values[2], scroll_chunks)]
-
-
 def parse_keyboard(keyboard):
     keys = []
     for name in keyboard.split():
@@ -155,13 +158,18 @@ def parse_keyboard(keyboard):
     return keys
 
 
-def parse_output(raw_string, *, max_mouse_delta=MAX_MOUSE_DELTA, max_wheel_delta=MAX_WHEEL_DELTA):
-    """Return a thought and six safe action slices, or raise ``ValueError``.
+def parse_reply(raw_string, *, max_mouse_delta=MAX_MOUSE_DELTA, max_wheel_delta=MAX_WHEEL_DELTA):
+    """Return ``{"thought", "mouse", "slices"}`` for a well formed reply.
 
-    Only <|action_sep|> separates slices. One through six keyboard slices are
-    accepted; missing slices become no-ops. Extra slices, multiple action blocks,
-    incomplete blocks, out-of-range deltas, unknown keys, and trailing text are
-    rejected instead of being silently interpreted as keyboard input.
+    "mouse" holds the batch totals (dx, dy, wheel) exactly as the model wrote
+    them; the server does not spread them over the frames, because only the
+    client executes them.  "slices" holds the keyboard of each frame, in
+    order; a frame the model left without keys presses nothing.
+
+    Only <|action_sep|> separates slices.  One through six keyboard slices are
+    accepted.  Extra slices, multiple action blocks, incomplete blocks,
+    out-of-range deltas, unknown keys, and trailing text are rejected instead
+    of being silently interpreted as keyboard input.
     """
     if not isinstance(raw_string, str):
         raise ValueError("Model output must be a string")
@@ -179,27 +187,23 @@ def parse_output(raw_string, *, max_mouse_delta=MAX_MOUSE_DELTA, max_wheel_delta
     mouse_values = _mouse_components(
         parts[0], max_mouse_delta=max_mouse_delta, max_wheel_delta=max_wheel_delta,
     )
-    mouse_slices = _mouse_slices(mouse_values, NUM_CHUNK, len(slices))
-    actions = []
-    for keyboard, mouse in zip(slices, mouse_slices):
-        actions.append((mouse, parse_keyboard(keyboard)))
-    actions.extend(((0, 0, 0), []) for _ in range(NUM_CHUNK - len(actions)))
+    keyboards = [parse_keyboard(keyboard) for keyboard in slices]
 
     thought = (_strip_qwen_thinking(thought)
                .replace("<|im_start|>", "")
                .replace(THOUGHT_START, "")
                .replace(THOUGHT_END, "")
                .strip())
-    return thought, actions
+    return {"thought": thought, "mouse": mouse_values, "slices": keyboards}
 
 
 def validate_action_reply(reply, *, max_mouse_delta=MAX_MOUSE_DELTA, max_wheel_delta=MAX_WHEEL_DELTA):
     """Validate the action contract before publishing a reply.
 
     The server retains its final chat envelope token; clients receive content
-    without that token. Do not repair or truncate malformed actions.
+    without that token.  Do not repair or truncate malformed actions.
     """
-    parse_output(
+    return parse_reply(
         reply.removesuffix(IM_END),
         max_mouse_delta=max_mouse_delta,
         max_wheel_delta=max_wheel_delta,

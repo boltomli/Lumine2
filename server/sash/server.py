@@ -48,7 +48,7 @@ from sash.protocol.action_only import (
     PROTOCOL_VERSION as ACTION_ONLY_PROTOCOL_VERSION,
     FORBIDDEN_MARKERS,
     ActionOnlyViolation,
-    parse_action_only,
+    resolve_action_only,
     validate_clean_history,
     validated_decoder_policy,
 )
@@ -56,6 +56,7 @@ from sash import special_tokens
 from sash.special_tokens import (
     ACTION_START_ID,
     IMAGE_PAD_ID,
+    IM_END,
     IM_END_ID,
     NEWLINE_ID,
     STOP_IDS,
@@ -70,6 +71,7 @@ from transformers import AutoProcessor
 
 from sash import ENGINE, engine
 from sash.engine import GraphExecutor, Req, MODEL_PATH, DEVICE, DTYPE, _gumbel_argmax
+from sash.frame_size import parse_frame_size
 from sash.vision_preprocess import (
     HAS_TORCHVISION_JPEG,
     decode_and_resize_cpu,
@@ -332,9 +334,9 @@ class SessionState:
 
 _state          = SessionState()
 _idle_secs      = 10.0     # overwritten by --idle-reset-secs at startup
-_kv_window      = 32768    # overwritten by --kv-window at startup
 _stateless      = False    # overwritten by --stateless at startup; reset before every request
 _force_thinking_steps = -1 # <= 0 disables periodic forced thinking
+_frame_size     = None     # overwritten by --frame-size at startup; None means no cap
 _request_slot_lock = threading.Lock()  # non-blocking 409 guard for active HTTP requests/SSE streams
 _inference_lock = threading.RLock()  # one GPU operation at a time (active turn or background compaction)
 _tp2_health_cache: dict | None = None
@@ -611,7 +613,8 @@ def _predecode_user_image_cpu(user_msg: dict) -> dict | None:
         if cur_image is None:
             return None
         raw, is_jpeg = cur_image
-        t_cpu, rh, rw, image_wh = decode_and_resize_cpu(raw, is_jpeg, _ip)
+        t_cpu, rh, rw, image_wh = decode_and_resize_cpu(raw, is_jpeg, _ip,
+                                                        max_frame_size=_frame_size)
         return {
             "source_content": user_msg.get("content"),
             "raw": raw,
@@ -653,7 +656,8 @@ def _image_preprocess(raw: bytes, is_jpeg: bool) -> tuple[torch.Tensor, torch.Te
     if pre is not None and pre["is_jpeg"] == is_jpeg and (pre["raw"] is raw or pre["raw"] == raw):
         _predecoded_tls.entry = None
         predecoded = (pre["t_cpu"], pre["rh"], pre["rw"])
-    return preprocess_image(raw, is_jpeg, _ip, DEVICE, DTYPE, predecoded=predecoded)
+    return preprocess_image(raw, is_jpeg, _ip, DEVICE, DTYPE, predecoded=predecoded,
+                            max_frame_size=_frame_size)
 
 
 def _tokenise_rendered(text: str, images: list[tuple[bytes, bool]]) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
@@ -1054,6 +1058,10 @@ def _prefill_and_decode(
         first_tok = _sample_first_token(logits, force_thinking=force_thinking)
         tokens, accept_rate, n_steps, reply, guard_info = _decode_with_format_guard(
             first_tok, draft, max_tokens)
+    # <|im_end|> is the chat envelope, not part of the action protocol.  The
+    # client parses the envelope and rejects anything behind <|action_end|>,
+    # so the published reply stops at the envelope.
+    reply = reply.removesuffix(IM_END)
     e3.record()
 
     _state.pending_close = True   # <|im_end|>\n rides on the next turn's prefill
@@ -1765,9 +1773,11 @@ def _snapshot_reasoning_context(allow_images: bool | None = None) -> dict:
     """The sparse prefix actually used for this inference, before its reply.
 
     Raw base64 image payloads are stripped to lightweight image_ref placeholders
-    by default so include_reasoning_context=true responses stay compact (< 8 KiB).
+    by default, so the reasoning context stays compact (< 8 KiB).  The images
+    come back only when the request asks for them and the server allows it
+    (ALLOW_CONTEXT_IMAGE_ECHO).
     """
-    context = _state.reasoning_context
+    context = getattr(_state, "reasoning_context", None)
     keep_images = (
         bool(allow_images)
         if allow_images is not None
@@ -1848,9 +1858,9 @@ def _run_turn(messages: list[dict], max_tokens: int, parse_ms: float, action_onl
     n_cached   = len(_state.turn_kv_counts)
     t_prep = time.perf_counter()
     prefill_msgs, images, image_wh, n_evicted, cold_start = _prepare_chat(messages)
-    reasoning_snapshot = (_snapshot_reasoning_context()
-                          if getattr(_state, "_include_reasoning_context", False)
-                          and _reasoning else None)
+    # The reasoning prefix is the client's only view of what the server kept,
+    # so a reasoning-mode turn always publishes it.
+    reasoning_snapshot = _snapshot_reasoning_context() if _reasoning else None
     prepare_ms = (time.perf_counter() - t_prep) * 1000
     force_thinking = False if action_only else _should_force_thinking()
     if action_only:
@@ -1918,7 +1928,9 @@ def _stream_checked_reasoning(messages, max_tokens, base, parse_ms, action_only=
     yield sse({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": extras.get("finish_reason", "stop")}],
                "usage": {"prompt_tokens": extras["n_prefill_tok"],
                          "completion_tokens": extras["n_generated"],
-                         "total_tokens": extras["n_prefill_tok"] + extras["n_generated"]}})
+                         "total_tokens": extras["n_prefill_tok"] + extras["n_generated"]},
+               **({"reasoning_context": extras["reasoning_context"]}
+                  if _reasoning and extras.get("reasoning_context") is not None else {})})
     yield b"data: [DONE]\n\n"
 
 
@@ -1995,15 +2007,14 @@ async def chat_completions(request: Request):
         "request_bytes": len(raw_body),
     }
     try:
-        # Without reasoning every request is action-only; with it, clients opt in per request.
-        action_only = parse_action_only(body) or not _reasoning
+        # The server owns the evaluation mode; a request may not contradict it.
+        action_only = resolve_action_only(body, server_reasoning=_reasoning)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     client_msgs = body.get("messages", [])
     sys_end     = 1 if (client_msgs and client_msgs[0]["role"] == "system") else 0
     sys_msgs    = client_msgs[:sys_end]
     cur_user    = client_msgs[-1] if client_msgs else {}
-    include_ctx = bool(body.get("include_reasoning_context"))
     allow_ctx_images = (
         body.get("include_reasoning_context_images") is True
         and config.get_bool("ALLOW_CONTEXT_IMAGE_ECHO")
@@ -2089,7 +2100,6 @@ async def chat_completions(request: Request):
                 n_history = max(0, sum(1 for m in messages if m["role"] == "user") - 1)
                 try:
                     _predecoded_tls.entry = predecoded
-                    _state._include_reasoning_context = include_ctx
                     _state._include_reasoning_context_images = allow_ctx_images
                     try:
                         reply_local, extras_local = _handle_chat(
@@ -2097,7 +2107,6 @@ async def chat_completions(request: Request):
                         )
                     finally:
                         _predecoded_tls.entry = None
-                        _state._include_reasoning_context = False
                         _state._include_reasoning_context_images = False
                         _executor.set_action_only(False)
                     _record_history(cur_user, reply_local)
@@ -2267,8 +2276,12 @@ async def chat_completions(request: Request):
     }
     if action_only and extras.get("decoder_policy") is not None:
         response_body["decoder_policy"] = extras["decoder_policy"]
-    if include_ctx and _reasoning:
-        response_body["reasoning_context"] = extras["reasoning_context"]
+    if _reasoning:
+        # The client needs the retained prefix to line its logs up with the
+        # frames it saved, so reasoning mode always returns it.
+        reasoning_context = extras.get("reasoning_context")
+        if reasoning_context is not None:
+            response_body["reasoning_context"] = reasoning_context
     serialize_start = time.perf_counter()
     response = JSONResponse(response_body, background=bg_task)
     transport_timing.update(
@@ -2432,6 +2445,8 @@ async def health():
                               if _state.reasoning_context is not None else 0),
             "max_len":       _executor.max_len,
             "capacity_left": _executor.max_len - req_pos_val,
+            "frame_size": (f"{_frame_size[0]}x{_frame_size[1]}" if _frame_size else "none"),
+            "max_output_tokens": config.get_int("SERVER_MAX_OUTPUT_TOKENS") or None,
         }
     finally:
         if lock_acquired:
@@ -2450,8 +2465,13 @@ def main():
                         help="Reset GDN/KV state after this many seconds of inactivity (default: 10; <= 0 disables)")
     parser.add_argument("--stateless",  action="store_true",
                         help="Reset session before every request (baseline eval mode)")
-    parser.add_argument("--kv-window", type=int, default=config.get_int("MAX_LEN"),
-                        help="Max KV tokens to keep in streaming mode; evict oldest turns above this (default: MAX_LEN, otherwise 131072)")
+    parser.add_argument("--frame-size", type=parse_frame_size, default=None,
+                        help=(
+                            "Largest frame the server accepts, as WxH; bigger frames are "
+                            "downscaled before they reach the vision encoder. The frame is "
+                            "the largest part of a turn, so this is what keeps a reply "
+                            "inside the caller's time budget (0 disables the cap)"
+                        ))
     parser.add_argument(
         "--reasoning", action=argparse.BooleanOptionalAction, default=True,
         help=(
@@ -2538,16 +2558,16 @@ def main():
     if args.reasoning_history_rounds < 0:
         parser.error("--reasoning-history-rounds must be >= 0")
 
-    global _idle_secs, _kv_window, _stateless
+    global _idle_secs, _stateless
     global _force_thinking_steps, _reasoning, _reasoning_history_rounds
-    global _action_window_frames
+    global _action_window_frames, _frame_size
     _idle_secs         = args.idle_reset_secs
-    _kv_window         = args.kv_window
     _stateless         = args.stateless
     _reasoning         = args.reasoning
     _reasoning_history_rounds = args.reasoning_history_rounds
     _force_thinking_steps = args.force_thinking_steps
     _action_window_frames = args.action_window_frames
+    _frame_size        = args.frame_size
 
     _install_log_handlers(args.log_file)
     init_engine()

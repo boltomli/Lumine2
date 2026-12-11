@@ -13,6 +13,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from sash import config
+from sash.frame_size import parse_frame_size
 
 
 class EngineReady(Exception):
@@ -31,7 +32,8 @@ class SamplingCliTests(unittest.TestCase):
             raise EngineReady
 
         ns = dict(argparse=argparse, config=config, math=math, os=os,
-                  _install_log_handlers=lambda _: None, init_engine=init_engine)
+                  _install_log_handlers=lambda _: None, init_engine=init_engine,
+                  parse_frame_size=parse_frame_size)
         exec(compile(ast.Module(body=[main], type_ignores=[]), 'server.py', 'exec'), ns)
         with patch.dict(os.environ, env or {}, clear=True), patch.object(sys, 'argv', ['server', *flags]):
             ns['main']()
