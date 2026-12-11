@@ -346,7 +346,7 @@ class MLXSession:
 
     # ── one turn ────────────────────────────────────────────────────────────
     def turn(self, image_path=None, text="", max_tokens=None, temperature=None,
-             logits_processors=None):
+             logits_processors=None, sampler=None):
         """Run one turn: one frame (optional) and one instruction.
 
         ``image_path`` may be a path or an already-decoded PIL image.
@@ -433,6 +433,7 @@ class MLXSession:
             position_ids=position_ids,
             rope_deltas=rope_delta,
             logits_processors=logits_processors,
+            sampler=sampler,
             **extra,
         )
         # The first token only arrives once the prompt has been prefilled, so

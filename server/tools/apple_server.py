@@ -21,17 +21,21 @@ The puzzle profile -- a decision every five seconds, and a thought on every
 one of them:
 
     python tools/apple_server.py --model ../models/Lumine2-int4 --port 8081 \\
-        --force-thinking-steps 1 --thinking-budget-tokens 48 \\
-        --window slide --window-turns 6 --max-len 8192 \\
         --warmup-prompt-file ../client/prompts/games/puzzle_generic_cn.txt \\
         --warmup-instruction "找出房间里的钥匙。"
 
 ``--force-thinking-steps 1`` opens a thought on every turn,
 ``--thinking-budget-tokens`` caps how long a thought may run, and the window
-keeps six frames -- the same number the client keeps -- so the context stays
-small enough for an action to fit into five seconds.  The warmup prefills the
-system prompt while the server starts, which takes the slow first prefill
-off the first action.
+keeps sixteen turns -- enough for the model to remember what it already
+tried -- so the context stays small enough for an action to fit into five
+seconds.  The warmup prefills the system prompt while the server starts,
+which takes the slow first prefill off the first action.
+
+The frame size is the other half of the budget, and it lives on the client:
+a 1280x720 frame is about 900 tokens of vision and prefills them in six
+seconds on an M4, so the game has to send 640x360 frames
+(``--frame-size 640x360``) to keep an action inside five seconds.  That is
+the same trade the CUDA server's 360p int4 profile makes.
 """
 
 from __future__ import annotations
@@ -55,6 +59,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import mlx.core as mx  # noqa: E402
 from fastapi import FastAPI, HTTPException  # noqa: E402
 from fastapi.responses import JSONResponse  # noqa: E402
+from mlx_vlm.sample_utils import apply_top_p  # noqa: E402
 from PIL import Image  # noqa: E402
 
 from sash.protocol.action_only import (  # noqa: E402
@@ -66,12 +71,19 @@ from sash.protocol.action_only import (  # noqa: E402
 from sash.protocol.action_validation import validate_action_reply  # noqa: E402
 from sash.protocol.reasoning_history import ReasoningHistory  # noqa: E402
 from sash.special_tokens import (  # noqa: E402
+    ACTION_END_ID,
     ACTION_START_ID,
+    IM_END_ID,
     THOUGHT_END_ID,
     THOUGHT_START,
     THOUGHT_START_ID,
 )
 from tools.mlx_session import MLXSession  # noqa: E402
+
+# The action block's separator.  sash.special_tokens does not carry an id for
+# it -- it is not a stop token and nothing compares it by id -- but the
+# tokenizer maps it to this one, and the gate needs it.
+ACTION_SEP_ID = 248079
 
 MODEL_NAME = "Lumine2"
 IDLE_RESET_SECS = 10.0
@@ -188,6 +200,83 @@ def _only_token(logits, token_id):
     return out
 
 
+# The tokens that end the reasoning phase (sash/kernels/phase_temperature.py).
+PHASE_END_IDS = (THOUGHT_END_ID, ACTION_START_ID, ACTION_END_ID, IM_END_ID)
+
+
+class _ActionStart:
+    """Open the action block with its header, like the CUDA server does.
+
+    The CUDA server hard-selects <|action_start|> as the first token of an
+    action-only turn (``_sample_first_token``); the envelope is then always
+    well formed, whatever the model would have opened the turn with.
+    """
+
+    def __init__(self):
+        self.step = 0
+
+    def __call__(self, tokens, logits):
+        step = self.step
+        self.step += 1
+        if step == 0:
+            return _only_token(logits, ACTION_START_ID)
+        return logits
+
+
+class _Phase:
+    """Which sampling phase a turn is in.
+
+    The CUDA server does not sample a whole turn with one setting: the
+    thought is sampled with the reasoning settings and the action with the
+    action settings.  The phase starts at <|thought_start|> and ends at
+    <|thought_end|>, <|action_start|>, <|action_end|> or <|im_end|> -- the
+    same rule as ``sash.kernels.phase_temperature.phase_after_token``.
+    """
+
+    def __init__(self):
+        self.in_reasoning = False
+
+    def after(self, token):
+        """Move the phase on with the token that was just sampled."""
+        self.in_reasoning = (
+            (self.in_reasoning or token == THOUGHT_START_ID)
+            and token not in PHASE_END_IDS
+        )
+        return self.in_reasoning
+
+
+class _PhaseSampler:
+    """Sample with the settings of the phase the turn is in.
+
+    The temperature comes first and the nucleus filter runs on the tempered
+    distribution, the way the CUDA server does it ("Filter AFTER
+    temperature scaling").  Greedy decoding would pin the model to its
+    argmax, which is how an agent ends up replaying the same empty action
+    over and over: the thought says it will press a key, the action says
+    nothing happened.
+    """
+
+    def __init__(self, phase, reasoning_temperature, reasoning_top_p,
+                 action_temperature, action_top_p):
+        self.phase = phase
+        self.reasoning_temperature = float(reasoning_temperature)
+        self.reasoning_top_p = float(reasoning_top_p)
+        self.action_temperature = float(action_temperature)
+        self.action_top_p = float(action_top_p)
+
+    def __call__(self, logprobs):
+        if self.phase.in_reasoning:
+            temp, top_p = self.reasoning_temperature, self.reasoning_top_p
+        else:
+            temp, top_p = self.action_temperature, self.action_top_p
+        if temp <= 0:
+            return mx.argmax(logprobs, axis=-1)
+        scaled = logprobs * (1.0 / temp)
+        if 0 < top_p < 1.0:
+            scaled = apply_top_p(scaled, top_p)
+        return mx.random.categorical(scaled)
+
+
 class _ThinkingGate:
     """Force the opening token and cap the thought length.
 
@@ -207,7 +296,8 @@ class _ThinkingGate:
     ``<|thought_start|>...<|thought_end|><|action_start|>...``.
     """
 
-    def __init__(self, force_start: bool, budget: int):
+    def __init__(self, phase, force_start, budget):
+        self.phase = phase
         self.force_start = force_start
         self.budget = int(budget)
         self.step = 0
@@ -222,6 +312,7 @@ class _ThinkingGate:
                 return _only_token(logits, THOUGHT_START_ID)
             return logits
         last = int(tokens[-1])
+        self.phase.after(last)
         if last == THOUGHT_START_ID:
             self.in_thinking = True
             self.thought_tokens = 0
@@ -235,6 +326,12 @@ class _ThinkingGate:
         if self.budget > 0 and self.thought_tokens >= self.budget:
             # The budget is spent: the thought has to end here.
             return _only_token(logits, THOUGHT_END_ID)
+        # The action block's own separators do not belong inside a thought.
+        # Masking them is what the CUDA server's grammar does, and it is what
+        # keeps a thought from turning into an action body without its header
+        # ("0 0 0<|action_sep|>..."), which the client cannot parse.
+        logits[:, ACTION_SEP_ID] = ZERO_MASS_LOGIT
+        logits[:, ACTION_END_ID] = ZERO_MASS_LOGIT
         if int(mx.argmax(logits, axis=-1)) == ACTION_START_ID:
             # The model is done thinking and wants to act.  Close the thought
             # first: the action block may not open inside one, and a thought
@@ -305,6 +402,10 @@ async def lifespan(app: FastAPI):
     STATE.window_policy = args.window
     STATE.window_turns = args.window_turns
     STATE.reasoning = ReasoningHistory(history_rounds=args.reasoning_history_rounds)
+    STATE.reasoning_temperature = args.reasoning_temperature
+    STATE.reasoning_top_p = args.reasoning_top_p
+    STATE.action_temperature = args.action_temperature
+    STATE.action_top_p = args.action_top_p
     print(f"[apple-server] ready on {args.host}:{args.port} "
           f"({'reasoning' if args.reasoning else 'instant'} mode)", flush=True)
     if args.warmup_prompt_file:
@@ -489,7 +590,9 @@ def _run_turn(system_text, image, text, max_tokens, action_only, include_context
                 config=STATE.config,
                 system_prompt=system_text,
                 max_tokens=max_tokens,
-                temperature=0.0,
+                # The phase sampler below does the sampling; this is only the
+                # fallback for a turn without one.
+                temperature=1.0,
                 max_context=STATE.max_len,
                 window_policy=STATE.window_policy,
                 window_turns=STATE.window_turns,
@@ -501,19 +604,30 @@ def _run_turn(system_text, image, text, max_tokens, action_only, include_context
         session = STATE.session
 
     processors = []
+    phase = _Phase()
     if action_only:
-        # The instant mode never thinks, so the thought markers are masked out.
+        # The instant mode never thinks, so the thought markers are masked out
+        # and the action block is opened right away, like the CUDA server's
+        # action_only policy does.
         processors.append(_action_only_processor())
+        processors.append(_ActionStart())
     else:
         processors.append(_ThinkingGate(
+            phase=phase,
             force_start=_should_force_thinking(),
             budget=STATE.thinking_budget_tokens,
         ))
+    sampler = _PhaseSampler(
+        phase,
+        STATE.reasoning_temperature, STATE.reasoning_top_p,
+        STATE.action_temperature, STATE.action_top_p,
+    )
     reply, stats = session.turn(
         image_path=image,
         text=text,
         max_tokens=max_tokens,
         logits_processors=processors,
+        sampler=sampler,
     )
     reply = reply.strip()
     _record_thinking_result(reply.startswith(THOUGHT_START))
@@ -591,7 +705,7 @@ def main(argv=None):
     ap.add_argument("--force-thinking-steps", type=int, default=1,
                     help="force a thought when the preceding N-1 turns did not "
                          "think; 1 thinks every turn, <= 0 lets the model choose")
-    ap.add_argument("--thinking-budget-tokens", type=int, default=48,
+    ap.add_argument("--thinking-budget-tokens", type=int, default=40,
                     help="cap a thought at this many tokens (0: no cap); the "
                          "per-action time budget is what this protects")
     ap.add_argument("--max-len", type=int, default=8192,
@@ -602,7 +716,7 @@ def main(argv=None):
                          "none resets the session, slide drops the oldest turns' "
                          "KV rows and keeps the recurrent state, rebuild rolls the "
                          "recurrent state back and prefills the retained turns")
-    ap.add_argument("--window-turns", type=int, default=6,
+    ap.add_argument("--window-turns", type=int, default=16,
                     help="how many turns the window keeps")
     ap.add_argument("--warmup-prompt-file", default="",
                     help="the game client's system prompt template; the server "
@@ -611,6 +725,14 @@ def main(argv=None):
     ap.add_argument("--warmup-instruction", default="",
                     help="the task instruction the game client sends, for the "
                          "<instruction> placeholder of the warmup prompt")
+    ap.add_argument("--reasoning-temperature", type=float, default=1.0,
+                    help="sampling temperature inside a thought")
+    ap.add_argument("--reasoning-top-p", type=float, default=0.95,
+                    help="nucleus threshold inside a thought")
+    ap.add_argument("--action-temperature", type=float, default=1.0,
+                    help="sampling temperature for the action block")
+    ap.add_argument("--action-top-p", type=float, default=0.99,
+                    help="nucleus threshold for the action block")
     args = ap.parse_args(argv)
 
     import uvicorn
