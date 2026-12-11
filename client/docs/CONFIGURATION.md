@@ -230,6 +230,16 @@ The adaptive extension needs a successor reply that is already being inferred at
       <td valign="top" style="overflow-wrap: anywhere;"><code>0</code></td>
     </tr>
     <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--mouse-<wbr>granularity</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">How the mouse displacement of a step reaches the game. <code>batch</code> injects the whole displacement once, at the start of the step: the game integrates the same total, and a movement of a few pixels is not rounded away by Windows' pointer acceleration. <code>split</code> spreads it over the six frames of the step, which turns the view more smoothly but sends many tiny movements the system may drop. The totals are the same either way</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>batch</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--mouse-<wbr>probe</code> DX DY</td>
+      <td valign="top" style="overflow-wrap: anywhere;">Inject DX DY pixels of mouse movement into the focused window, once as a single movement and once split over six frames, report how far the pointer actually moved each time, and exit. It tells &quot;the model never asked&quot; from &quot;the system rounded the movement away&quot; from &quot;the game ignores injected input&quot;. Needs the game window in the foreground</td>
+      <td valign="top" style="overflow-wrap: anywhere;">—</td>
+    </tr>
+    <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>--capture-<wbr>order</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">When the next frame is captured. <code>after-action</code> takes it once the previous action has run, so every step shows the model the result of its own action, at the cost of about 200 ms per step; <code>before-action</code> takes it before the action runs, so the inference overlaps the action: the step is shorter but the picture lags one step; <code>auto</code> uses the former for reasoning and the latter for instant</td>
       <td valign="top" style="overflow-wrap: anywhere;"><code>auto</code></td>

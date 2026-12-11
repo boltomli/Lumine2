@@ -10,6 +10,9 @@ DEFAULT_FRAME_SIZE = "1280x720"
 # once, so the capture layer and the model layer agree on the frame the model
 # actually sees.
 _target_frame_size = (1280, 720)
+# The cap the server reports in /health.  The model never sees more than this,
+# so the client sends that size and plans the mouse in the same pixels.
+_server_frame_size = None
 
 
 def parse_frame_size(spec):
@@ -40,6 +43,32 @@ def target_frame_size():
     return _target_frame_size
 
 
+def set_server_frame_size(spec):
+    """Set the frame cap the server reports; return the resolved size.
+
+    ``None`` or ``"none"`` means the server does not cap the frame.  The cap
+    belongs to the server, so the client sends frames the model will really
+    see and plans the mouse in those pixels.
+    """
+    global _server_frame_size
+    if spec is None or str(spec).strip().lower() in ("", "none"):
+        _server_frame_size = None
+        return None
+    _server_frame_size = parse_frame_size(spec)
+    return _server_frame_size
+
+
+def effective_frame_size(target=None):
+    """Return the size the model sees: the client's target under the server's cap."""
+    limit = target if target is not None else _target_frame_size
+    cap = _server_frame_size
+    if limit is None:
+        return cap
+    if cap is None:
+        return limit
+    return (min(limit[0], cap[0]), min(limit[1], cap[1]))
+
+
 def scaled_frame_size(width, height, target=None):
     """Return the size the model sees for a capture of width x height.
 
@@ -47,7 +76,7 @@ def scaled_frame_size(width, height, target=None):
     native size.  The capture layer needs this to turn a displacement that the
     model planned in frame pixels into screen pixels.
     """
-    limit = target if target is not None else _target_frame_size
+    limit = effective_frame_size(target)
     max_w, max_h = limit if limit is not None else (MAX_FRAME_WIDTH, MAX_FRAME_HEIGHT)
     scale = min(1.0, max_w / max(width, 1), max_h / max(height, 1))
     if scale >= 1.0:

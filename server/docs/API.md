@@ -44,7 +44,7 @@ A reply contains an optional thought followed by one action covering **six 33 ms
 <|thought_start|>…<|thought_end|><|action_start|>dx dy wheel<|action_sep|>keys<|action_sep|>…<|action_sep|>keys<|action_end|>
 ```
 
-`dx dy wheel` is the total mouse movement over the six slices; each slice lists the keys held. The server validates that envelope with `sash.protocol.action_validation.validate_action_reply(reply)` and never publishes a reply it cannot execute; the client splits the totals over the frames and presses the keys. The full split of duties is in the [client and server contract](CONTRACT.md).
+`dx dy wheel` is the total mouse movement over the six slices; each slice lists the keys held. The server validates that envelope with `sash.protocol.action_validation.validate_action_reply(reply)` and never publishes a reply it cannot execute; the client turns the totals into movements and presses the keys. The full split of duties is in the [client and server contract](CONTRACT.md).
 
 ## 3. Manage the Session
 

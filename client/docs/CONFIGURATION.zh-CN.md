@@ -230,6 +230,16 @@
       <td valign="top" style="overflow-wrap: anywhere;"><code>0</code></td>
     </tr>
     <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--mouse-<wbr>granularity</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">一步的鼠标位移如何到达游戏。<code>batch</code> 把整步位移一次性注入：游戏积分到的总量不变，而几像素的位移不会被 Windows 的指针加速四舍五入掉；<code>split</code> 把它摊到这一步的六帧，转视角更平滑，但会送出许多可能被系统丢掉的小位移。两种方式的总位移完全相同</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>batch</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--mouse-<wbr>probe</code> DX DY</td>
+      <td valign="top" style="overflow-wrap: anywhere;">向前台窗口注入 DX DY 像素的鼠标位移，一次整批注入、一次摊到六帧，分别报告指针实际移动了多远，然后退出。用它区分「模型根本没要求动鼠标」「系统把位移四舍五入掉了」「游戏不认注入的鼠标」。需要游戏窗口在前台</td>
+      <td valign="top" style="overflow-wrap: anywhere;">—</td>
+    </tr>
+    <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>--capture-<wbr>order</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">截帧时机：<code>after-action</code> 在上一批动作执行完后截帧，模型每一步都能看到自己动作的结果，代价是每步多约 200ms；<code>before-action</code> 在动作执行前截帧，推理与动作并行，步长更短但画面比动作晚一步；<code>auto</code> 让 reasoning 用前者、instant 用后者</td>
       <td valign="top" style="overflow-wrap: anywhere;"><code>auto</code></td>

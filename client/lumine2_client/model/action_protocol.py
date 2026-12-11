@@ -172,15 +172,50 @@ def _mouse_components(text):
     return values
 
 
-def _mouse_slices(values, scroll_chunks):
-    """Spread dx/dy over all NUM_CHUNK slices and the wheel over the given slices.
+def _mouse_slices(values, scroll_chunks, granularity="batch"):
+    """Turn the mouse totals into the per-frame movement of the six slices.
 
-    Both totals are preserved exactly. X/Y keep moving through slices the model
+    The totals are preserved exactly. X/Y keep moving through slices the model
     left without keys, so the batch timing does not depend on the slice count.
+
+    ``granularity`` decides how the X/Y total reaches the game:
+
+    ``split``
+        Every slice carries its share of the movement, so the view turns
+        smoothly over the batch.
+    ``batch``
+        The first slice carries the whole movement and the others carry
+        nothing.  The game integrates the same total either way, but a
+        relative move of one or two pixels is at the mercy of Windows'
+        pointer acceleration, which can round it away -- and a model that
+        asks for 15 pixels produces six injections of two or three pixels
+        that the game never sees.  One event of 15 pixels arrives.
     """
     dx, dy, wheel = values
     scrolls = split_evenly(wheel, scroll_chunks) + [0] * (NUM_CHUNK - scroll_chunks)
-    return list(zip(split_evenly(dx, NUM_CHUNK), split_evenly(dy, NUM_CHUNK), scrolls))
+    if granularity == "batch":
+        xs = [dx] + [0] * (NUM_CHUNK - 1)
+        ys = [dy] + [0] * (NUM_CHUNK - 1)
+    else:
+        xs = split_evenly(dx, NUM_CHUNK)
+        ys = split_evenly(dy, NUM_CHUNK)
+    return list(zip(xs, ys, scrolls))
+
+
+def mouse_totals(actions):
+    """Return the (dx, dy, wheel) totals of a parsed action batch.
+
+    The totals are what the model asked for; the slices hold the per-frame
+    shares the client executes.  The execution log prints the totals, so a
+    run shows at a glance whether the model asked to move the mouse at all
+    and how far it asked to go.
+    """
+    dx = dy = wheel = 0
+    for mouse, _keys in actions:
+        dx += mouse[0]
+        dy += mouse[1]
+        wheel += mouse[2]
+    return dx, dy, wheel
 
 
 def canonical_key(name):
@@ -195,7 +230,7 @@ def parse_keyboard(keyboard):
     return [canonical_key(name) for name in keyboard.split()]
 
 
-def parse_output(raw_string):
+def parse_output(raw_string, *, mouse_granularity="batch"):
     """Return a thought and six safe action slices, or raise ``ValueError``.
 
     Only <|action_sep|> separates slices; the old semicolon dialect is rejected.
@@ -203,6 +238,9 @@ def parse_output(raw_string):
     but still move the mouse, so dx/dy totals are executed exactly.
     Extra slices, multiple action blocks, incomplete blocks, and trailing text
     are rejected instead of being silently interpreted as keyboard input.
+
+    ``mouse_granularity`` picks how the mouse total reaches the game; see
+    :func:`_mouse_slices`.  The total is the same either way.
     """
     if not isinstance(raw_string, str):
         raise ValueError("Model output must be a string")
@@ -219,11 +257,11 @@ def parse_output(raw_string):
         raise ValueError(f"Action block must contain between 1 and {NUM_CHUNK} keyboard slices")
 
     mouse_values = _mouse_components(parts[0])
-    # Missing keyboard slices press nothing, but still carry their share of
-    # the X/Y movement so the batch total is executed in full.
+    # Missing keyboard slices press nothing, but the movement is still there:
+    # the batch total is executed in full, whichever granularity is used.
     keyboards = [parse_keyboard(keyboard) for keyboard in slices]
     keyboards.extend([] for _ in range(NUM_CHUNK - len(keyboards)))
-    actions = list(zip(_mouse_slices(mouse_values, len(slices)), keyboards))
+    actions = list(zip(_mouse_slices(mouse_values, len(slices), mouse_granularity), keyboards))
 
     thought = (_strip_qwen_thinking(thought)
                .replace("<|im_start|>", "")

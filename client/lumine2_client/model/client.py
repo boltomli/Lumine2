@@ -174,6 +174,11 @@ class ModelClient:
         for key in ("force_thinking_steps", "action_window_frames", "max_len"):
             if key in health:
                 config[key] = health[key]
+        # The frame cap belongs to the server: the model never sees a larger
+        # frame, so the client sends that size and plans the mouse in the
+        # pixels the model really sees.
+        if health.get("frame_size"):
+            config["frame_size"] = health["frame_size"]
         sampling_keys = ["action_temperature", "action_top_p"]
         if reasoning:
             sampling_keys = ["reasoning_temperature", "reasoning_top_p", *sampling_keys]

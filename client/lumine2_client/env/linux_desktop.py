@@ -121,6 +121,22 @@ def window_title(window):
     return display.window_title(window) if display is not None and window else ""
 
 
+def pointer_position():
+    """Return the (x, y) position of the pointer, or None if unknown.
+
+    The mouse probe reads it before and after an injection, so the report
+    shows how many pixels the system actually moved the pointer.
+    """
+    display = _x11()
+    if display is None:
+        return None
+    try:
+        x, y = display.pointer_position()
+    except RuntimeError:
+        return None
+    return int(x), int(y)
+
+
 def activate_window(window):
     """Request focus as a pager would; the caller polls for the outcome."""
     display = _x11()

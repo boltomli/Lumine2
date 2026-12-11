@@ -34,6 +34,20 @@ def parse_args(argv=None):
                         help="Write the exact system prompt this run would send to PATH and exit. "
                              "Give that file to the server's --warmup-prompt-file and it can "
                              "prefill the prefix before the first action instead of inside it")
+    parser.add_argument("--mouse-granularity", choices=("batch", "split"), default="batch",
+                        help="How the mouse displacement of a step reaches the game. 'batch' "
+                             "injects the whole displacement once, at the start of the step: the "
+                             "game integrates the same total, and a movement of a few pixels is "
+                             "not lost to Windows' pointer acceleration (default: %(default)s). "
+                             "'split' spreads it over the six frames of the step, which turns "
+                             "the view more smoothly but sends many tiny movements the system "
+                             "may round away")
+    parser.add_argument("--mouse-probe", nargs=2, type=int, metavar=("DX", "DY"),
+                        help="Inject DX DY pixels of mouse movement into the focused window, "
+                             "once as a single movement and once split over six frames, report "
+                             "how far the pointer actually moved each time, and exit. Use it to "
+                             "tell 'the model did not ask' from 'the system rounded the "
+                             "movement away' from 'the game ignored the injection'")
     parser.add_argument("--start-delay", type=float, default=5,
                         help="Seconds before focusing/controlling the game (default: %(default)s)")
     parser.add_argument("--monitor-index", type=int, default=1)
@@ -290,12 +304,26 @@ def build_system_prompt(template, instruction, history_rounds=None, obs_interval
 
 def run_evaluation(run_loop, argv=None):
     args = parse_args(argv)
+    if args.mouse_probe is not None:
+        # The probe answers one question on its own: does an injected mouse
+        # movement reach the game?  It needs neither a game prompt nor the
+        # model server, only the focused window.
+        from lumine2_client.env.mouse_probe import format_report, probe
+
+        try:
+            report = probe(args.mouse_probe[0], args.mouse_probe[1])
+        except RuntimeError as exc:
+            print(f"The mouse probe cannot run here: {exc}", flush=True)
+            return
+        print(format_report(report), flush=True)
+        return
     games = list_games()
     select_game(args, games)
     apply_config(args, games)
     print(f"Instruction: {args.instruction}", flush=True)
     print(f"Keys released at batch handoff: {', '.join(sorted(args.handoff_release_keys)) or '(none)'}", flush=True)
     from lumine2_client.model.client import make_model_client
+    from lumine2_client.model.frame_size import effective_frame_size, set_server_frame_size
     from lumine2_client.model.inference import set_target_frame_size
     resolved_size = set_target_frame_size(args.frame_size)
     size_label = f"{resolved_size[0]}x{resolved_size[1]}" if resolved_size else "auto (capped at 1920x1080)"
@@ -313,6 +341,15 @@ def run_evaluation(run_loop, argv=None):
             if args.stop_on_stdin_close:
                 stop_when_closed(args.stop_descriptor, stop.event)
             server_config = stop.call(client.check_server_config, log_path=save_path)
+            # The server caps the frame it accepts, so the model never sees a
+            # larger one.  Sending that size keeps the pixels the model plans
+            # the mouse in and the pixels the input layer moves in the same
+            # frame.
+            server_frame = set_server_frame_size(server_config.get("frame_size"))
+            if server_frame:
+                effective = effective_frame_size()
+                print(f"Server frame cap: {server_config['frame_size']} -> model input "
+                      f"{effective[0]}x{effective[1]}", flush=True)
             prompt = load_prompt(args.game, client.mode)
             system_prompt = build_system_prompt(
                 prompt, args.instruction, server_config.get("reasoning_history_rounds"),

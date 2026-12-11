@@ -364,3 +364,16 @@ First, make sure your runtime settings are correct:
 > **The last step is especially easy to overlook—make sure this setting is Off!** Restoring the default mouse sensitivity in Windows and the game does not replace disabling this option separately. It adjusts pointer displacement based on mouse movement speed, which can cause the model to overshoot GUI targets and struggle to click buttons accurately.
 
 On Linux, the equivalent is a **flat** pointer acceleration profile for the client's virtual mouse; see the [Linux guide](client/docs/INSTALL.md#linux).
+
+### The view never turns and the mouse seems not to move. How do I find out why?
+
+Three steps, each ruling out one class of causes:
+
+1. **Read the step's `mouse=(dx,dy,wheel)` in the execution log.** The client prints and records it for every step. If it stays `(0, 0, 0)`, the model did not ask to move the mouse (nothing in the scene needs a new angle, or the prompt never told it to look around) -- the client is not at fault.
+2. **Measure whether the injection arrives:** bring the game window to the foreground and run
+   `python -m lumine2_client --mouse-probe 200 0`.
+   It injects the same movement twice -- once as a single movement, once split over six frames -- and reports how far the pointer actually moved each time.
+   - The pointer does not move at all -> the game (or a pointer lock) ignores injected input;
+   - The split injection moves noticeably less than the single one -> the system rounds small movements away, so keep the default `--mouse-granularity batch` (one injection for the whole step);
+   - Both move as asked -> the mouse path works; go back to step 1.
+3. **Fix the pointer settings if needed.** Windows' "Enhance pointer precision" distorts injected movement; turn it off, as in the GUI clicking FAQ above.

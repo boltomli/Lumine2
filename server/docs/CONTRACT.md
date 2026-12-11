@@ -55,7 +55,7 @@ client that gets a 404 simply carries on.
 | Action envelope validation | Server | always on | a malformed reply never reaches the client |
 | Screen capture, note injection | Client | `--frame-size`, `--step-interval` | — |
 | The system prompt (what the model is told) | Client | the prompt files, `--instruction` | — |
-| Splitting the mouse totals over the six frames | Client | the protocol | — |
+| Turning the mouse totals into movements | Client | `--mouse-granularity` | — |
 | Pressing keys and moving the mouse | Client | the protocol | — |
 | When to reset the session | Client | `--stall-streak`, `--stall-resets` | — |
 
@@ -171,8 +171,23 @@ The wire format of one reply:
 checks that a reply has exactly one action block, that the mouse header holds
 three integers inside the allowed range, that the frame count is within the
 protocol and that every key name is known. It does not split the movement.
-The client is the only side that splits the batch totals over the frames, and
+The client is the only side that turns the batch totals into movements, and
 the only side that presses anything.
+
+How the totals become movements is the client's choice, because the totals
+themselves do not change: `--mouse-granularity batch` (the default) injects
+the whole displacement of a step once, and `--mouse-granularity split` spreads
+it over the six frames of the step. One movement of fifteen pixels survives
+Windows' pointer acceleration; six movements of two or three pixels can be
+rounded away, and a model that asks for fifteen pixels a step is common.
+`python -m lumine2_client --mouse-probe 200 0` measures which way the system
+in front of the operator behaves.
+
+The client also converts the numbers before it injects them. The model plans
+in the pixels of the frame it saw, the frame may be smaller than the screen
+crop it came from, the server may cap the frame size, and the display scales
+relative mouse input by its DPI. The client undoes all of it, so one model
+pixel stays one pixel on the screen, and it prints the scale once per run.
 
 Because the client and the server are installed separately and cannot import
 each other, the protocol tables exist twice. `server/tests/test_protocol_parity.py`
@@ -189,7 +204,7 @@ and the same batch size.
 3. Every published reply is an envelope the client can execute: exactly one
    action block, the mouse header within range, every key name known.
 4. The mouse totals are preserved exactly: what the model asked for is what
-   the mouse does, spread over the frames.
+   the mouse does. Only the client decides how the total reaches the game.
 5. A reasoning-mode reply always carries `reasoning_context`.
 6. The server never publishes text behind `<|action_end|>`.
 7. One inference at a time; a concurrent request gets a 409.

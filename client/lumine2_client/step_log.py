@@ -5,6 +5,8 @@ import json
 import queue
 import threading
 
+from lumine2_client.model.action_protocol import mouse_totals
+
 
 def wall_time(timestamp):
     # astimezone() attaches the local offset (DST-aware), so values stay unambiguous.
@@ -16,6 +18,15 @@ def format_record(record, step, action_observation_index):
     row = {key: value for key, value in record.items() if not key.endswith("_monotonic")}
     row.update(step=step, executed_action_observation_index=action_observation_index,
                log_timezone=datetime.now().astimezone().isoformat()[-6:])
+    # The mouse totals of the batch: what the model asked to move, in the
+    # units the game receives.  Without them a run cannot tell "the model
+    # did not ask" from "the client dropped the movement".
+    action = row.get("action_string")
+    if isinstance(action, list):
+        try:
+            row["mouse"] = list(mouse_totals(action))
+        except (IndexError, TypeError, ValueError):
+            pass
     for key, value in list(row.items()):
         if key.endswith("_at_unix"):
             row[key[:-5]] = wall_time(value)
@@ -87,11 +98,14 @@ class StepLogger:
             except queue.Empty:
                 continue
             try:
+                mouse = row.get("mouse")
+                mouse_text = "" if mouse is None else f", mouse={tuple(mouse)}"
                 print(f"[{row['wall_time']}] Step: {row['step']}, "
                       f"reasoning={row.get('reasoning_emitted', False)}, "
                       f"status={row.get('action_status', row.get('inference_status', 'recorded'))}, "
                       f"Thought: {row.get('thought', '')}"
                       f", Action: {row.get('action_string', row.get('action', []))}"
+                      f"{mouse_text}"
                       f"{', Error: ' + str(row['error']) if 'error' in row else ''}", flush=True)
             except Exception:
                 return  # A closed console must not discard execution records.

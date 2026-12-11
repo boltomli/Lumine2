@@ -35,6 +35,12 @@ You have two operating modes:
 5. Every key name must exactly match the spelling in the "Valid Key Names" list below.
 6. Output only a plain string in the required format, with no line breaks, explanations, or quotation marks.
 
+**Mouse movement**
+- dx and dy are how far the pointer travels in this step (its 6 slices, 200 ms in total), in the picture pixels above.
+- To turn the view you must give a non-zero dx/dy; write 0 0 0 only when the view must not move.
+- A few pixels for the whole step (about +/-10) is invisible in the game; a clear camera turn wants roughly 30~150 pixels.
+- When several steps in a row must turn the same way, give a non-zero dx/dy in the same direction every step, otherwise the view stops turning.
+
 **Valid Key Names**
 - Mouse buttons: LB RB MB
 - Number keys: Zero One Two Three Four Five Six Seven Eight Nine

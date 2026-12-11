@@ -44,7 +44,7 @@ print(json.load(urllib.request.urlopen(request))["choices"][0]["message"]["conte
 <|thought_start|>…<|thought_end|><|action_start|>dx dy wheel<|action_sep|>keys<|action_sep|>…<|action_sep|>keys<|action_end|>
 ```
 
-`dx dy wheel` 表示六个时间片内的鼠标总位移，每个时间片列出保持按下的按键。服务端用 `sash.protocol.action_validation.validate_action_reply(reply)` 校验这个包络，不会发布客户端执行不了的回复；拆分工件与按键由客户端完成。完整分工见[客户端与服务端契约](CONTRACT.zh-CN.md)。
+`dx dy wheel` 表示六个时间片内的鼠标总位移，每个时间片列出保持按下的按键。服务端用 `sash.protocol.action_validation.validate_action_reply(reply)` 校验这个包络，不会发布客户端执行不了的回复；总位移如何变成实际移动、以及按键，都由客户端完成。完整分工见[客户端与服务端契约](CONTRACT.zh-CN.md)。
 
 ## 3. 管理会话
 

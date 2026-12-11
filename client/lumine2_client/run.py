@@ -105,11 +105,17 @@ def _execute_batch(game, action, timing, release_keys, next_response=None, *, co
 
 
 def run_loop(game, model_client, args, fout, *, system_prompt):
+    from functools import partial
+
     from lumine2_client.env.action_continuity import ActionContinuity, ContinuitySettings, LatencyEstimate
     from lumine2_client.env.mouse_guard import UserMouseGuard
-    from lumine2_client.model.action_protocol import parse_output
+    from lumine2_client.model.action_protocol import parse_output as parse_action_output
     from lumine2_client.model.inference import infer_action, error_details, process_frame, cancelled_record
 
+    # The mouse total of a step reaches the game the way this run asks for;
+    # the protocol itself does not care, the totals are the same.
+    parse_output = partial(parse_action_output,
+                            mouse_granularity=getattr(args, "mouse_granularity", "batch"))
     instruction = args.instruction
     user_mouse_pause_secs = max(0.0, float(getattr(args, "user_mouse_pause_ms", 0.0)) / 1000.0)
     # Paced runs capture one frame every `step_interval` seconds instead of as

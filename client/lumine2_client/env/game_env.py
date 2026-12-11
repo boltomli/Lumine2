@@ -21,8 +21,9 @@ import numpy as np
 
 from lumine2_client.env import platform_modules
 from lumine2_client.env.action_continuity import Observation
-from lumine2_client.model.action_protocol import split_evenly
 from lumine2_client.model.frame_size import scaled_frame_size
+from lumine2_client.model.mouse_scale import mouse_input_scale as _mouse_input_scale
+from lumine2_client.model.mouse_scale import scale_mouse_slices as _scale_mouse_slices
 
 desktop, inputs = platform_modules()
 CAPTURE_BEFORE_COUNTDOWN = desktop.CAPTURE_BEFORE_COUNTDOWN
@@ -41,30 +42,12 @@ def mouse_input_scale(frame_width, frame_height, pointer_scale=1.0):
     display travels 1.5 physical pixels per unit).  Multiplying a model
     displacement by the result turns it into the units the input layer needs.
     """
-    model_width, model_height = scaled_frame_size(frame_width, frame_height)
-    scale_x = (frame_width / model_width) if model_width else 1.0
-    scale_y = (frame_height / model_height) if model_height else 1.0
-    if pointer_scale and pointer_scale > 0:
-        scale_x /= pointer_scale
-        scale_y /= pointer_scale
-    return (scale_x, scale_y)
+    return _mouse_input_scale(frame_width, frame_height, pointer_scale)
 
 
 def scale_mouse_slices(action, scale):
     """Rescale the mouse part of an action batch, keeping every total exact."""
-    scale_x, scale_y = scale
-    if not action or (scale_x == 1.0 and scale_y == 1.0):
-        return action
-    total_x = sum(int(mouse[0]) for mouse, _ in action)
-    total_y = sum(int(mouse[1]) for mouse, _ in action)
-    scaled_x = int(round(total_x * scale_x))
-    scaled_y = int(round(total_y * scale_y))
-    if (scaled_x, scaled_y) == (total_x, total_y):
-        return action
-    parts_x = split_evenly(scaled_x, len(action))
-    parts_y = split_evenly(scaled_y, len(action))
-    return [((parts_x[index], parts_y[index], int(mouse[2])), keys)
-            for index, (mouse, keys) in enumerate(action)]
+    return _scale_mouse_slices(action, scale)
 
 
 def _open_timer():

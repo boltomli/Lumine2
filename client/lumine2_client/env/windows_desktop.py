@@ -349,6 +349,19 @@ def window_title(hwnd):
     return win32gui.GetWindowText(hwnd)
 
 
+def pointer_position():
+    """Return the (x, y) screen position of the cursor, or None if unknown.
+
+    The mouse probe reads it before and after an injection, so the report
+    shows how many pixels the system actually moved the pointer.
+    """
+    user32 = _pointer_user32()
+    pos = wintypes.POINT()
+    if not user32.GetCursorPos(ctypes.byref(pos)):
+        return None
+    return pos.x, pos.y
+
+
 def activate_window(hwnd):
     """Request foreground activation; return the error if Windows denied it."""
     import pywintypes
