@@ -44,6 +44,8 @@ def main():
     prefill = []
     decode = []
     empty_thoughts = 0
+    moved_turns = 0
+    key_turns = 0
     for i in range(turns):
         messages = [{"role": "system", "content": system},
                     {"role": "user", "content": [frame_part("room.png" if i % 2 == 0 else "corridor.png")]}]
@@ -61,11 +63,20 @@ def main():
         closed = "<|thought_end|>" in head
         if not thought:
             empty_thoughts += 1
+        body = reply.split("<|action_start|>")[-1].split("<|action_end|>")[0]
+        parts = body.split("<|action_sep|>")
+        mouse = parts[0].split()
+        moved = len(mouse) == 3 and any(float(v) for v in mouse)
+        keys = any(part.strip() for part in parts[1:])
+        if moved:
+            moved_turns += 1
+        if keys:
+            key_turns += 1
         print(f"\nturn {i+1}: {dt:.2f}s  prefill {server.get('prefill_s', 0):.2f}s  "
               f"decode {server.get('decode_s', 0):.2f}s  gen {server.get('generated_tokens', 0)}  "
               f"live_rows {server.get('live_rows', 0)}  evicted {server.get('evicted_rows', 0)}")
         print(f"  thought({len(thought)} chars, closed={closed}): {thought[:60]}")
-        print(f"  reply: {reply[:160]}")
+        print(f"  action: mouse={parts[0]!r} keys={parts[1:]}")
     print("\nall client round-trips OK")
     if len(times) > 1:
         steady = sorted(times[1:])
@@ -75,6 +86,7 @@ def main():
         print(f"prefill median {sorted(prefill)[len(prefill) // 2]:.2f}s, "
               f"decode median {sorted(decode)[len(decode) // 2]:.2f}s")
     print(f"empty thoughts: {empty_thoughts}/{turns}")
+    print(f"moved the mouse: {moved_turns}/{turns}, pressed keys: {key_turns}/{turns}")
     return 0
 
 
