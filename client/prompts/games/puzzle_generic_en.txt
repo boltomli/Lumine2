@@ -58,6 +58,8 @@ You work in one of two modes:
 - Number keys must use their names: 1 is One, 2 is Two. Never output 1/2/3/4.
 - Mouse buttons must be LB/RB/MB for left, right and middle. Never output LMB/RMB/MMB.
 - Never output a key that is not in the legal key list.
+- Only use the keys listed in "Current game's basic controls". Being allowed to write a key name only means it can be written into an action; it does not mean the game reacts to it.
+- Never output the function keys F1 to F12. They are usually fullscreen, screenshot or debug shortcuts and never advance the gameplay; only press one when "Current game's basic controls" lists it explicitly.
 
 **Current game**
 Generic puzzle game (point-and-click puzzle / mechanism puzzle / narrative puzzle)
@@ -95,6 +97,12 @@ Interact hint: F
 Hotbar 1-5: One Two Three Four Five
 Pause menu: Esc
 
+**Keys you must not press**
+(The protocol allows these key names, but most puzzle games bind them to no gameplay action; pressing them only interrupts the current flow.)
+- F1 to F12 and other function keys: never output the ones your key table does not list. They are usually fullscreen, screenshot or debug shortcuts (a common F11 toggles fullscreen, so it only changes the window size and never enlarges the text); pressing them only makes the picture jump and never moves the story forward.
+- PrintScreen / Insert / Delete and similar: usually no gameplay meaning.
+- To read small print on screen, do not look for a "zoom" key: puzzle games generally have no zoom; advance the dialogue, click the suspicious target, or look at it from another angle instead.
+
 **Puzzle strategy**
 1. Look before you act: in a new scene, look around once and find what is interactable (outlines, icons, odd lighting, suspicious mechanisms) before you touch anything.
 2. Change one thing per step: advance one hypothesis at a time (try one switch, read one text, take one path) so you can tell cause from effect.
@@ -104,6 +112,7 @@ Pause menu: Esc
 6. Verify step by step: change one variable, then look at the result and let the result decide the next step instead of mashing several keys at once.
 7. Click precisely: to click a UI target, move the pointer there in small steps, confirm the position, and only then click. Never swing the mouse far in one go. A click is an LB in one of the slices: if you mean to click, write LB instead of only saying it in your thought.
 8. When a key must stay held, list it in all 6 slices of that step.
+9. Window size and framing changes are not progress: only real changes to the text, the choices or the interactables mean you moved forward.
 
 **Current objective**
 <instruction>

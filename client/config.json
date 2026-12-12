@@ -39,6 +39,14 @@
     "puzzle_generic_en": {
       "instruction": "Read the scene, work out the mechanism, and solve the current puzzle with as few actions as possible",
       "handoff_release_keys": ["W", "A", "S", "D"]
+    },
+    "click_generic_cn": {
+      "instruction": "用鼠标点击推进剧情与解谜，只在画面明确要求输入文字时才打字",
+      "handoff_release_keys": ["LB", "RB"]
+    },
+    "click_generic_en": {
+      "instruction": "Advance the story and solve puzzles with mouse clicks, and type only when the screen explicitly asks for text",
+      "handoff_release_keys": ["LB", "RB"]
     }
   }
 }
